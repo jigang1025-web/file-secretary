@@ -451,7 +451,7 @@ def dev_status() -> None:
     w = api("GET", "/api/v1/watcher") or {}
     live = api("GET", "/api/v1/settings") or cfg   # 예비 모델로 바뀌면 바로 보이도록 매번 새로 읽는다
     with st.container(border=True, key="card-dev"):
-        st.markdown('<div class="fs-sec">서비스 상태 (개발자용)</div>'
+        st.markdown('<div class="fs-sec">서비스 상태</div>'
                     '<div class="fs-pills" style="margin:0 0 10px 0;justify-content:flex-start">'
                     + ai_pill(live)
                     + watcher_pill(w)
@@ -673,6 +673,15 @@ def choose_folder(rel: str) -> None:
         st.rerun()
 
 
+def count_label(d: dict) -> str:
+    """'폴더 3개 · 파일 142개' (없는 것은 빼고)."""
+    parts = []
+    if d.get("folders"):
+        parts.append(f"폴더 {d['folders']}개")
+    parts.append(f"파일 {d.get('files', 0)}{'개 이상' if d.get('files', 0) >= 999 else '개'}")
+    return " · ".join(parts)
+
+
 def folder_picker() -> None:
     """정리 폴더: 이름으로 찾거나 폴더를 둘러보며 고른다 (내 사용자 폴더 안에서)."""
     with st.container(border=True, key="card-3"):
@@ -690,29 +699,38 @@ def folder_picker() -> None:
             hits = api("GET", "/api/v1/folders/search", params={"q": q.strip()}, timeout=30) or []
             if not hits:
                 st.caption("그 이름의 폴더를 찾지 못했어요.")
-            for h in hits[:8]:
-                if st.button(f"{h['rel']}  ·  파일 {h['files']}개", key=f"hit-{h['rel']}", icon=":material/folder:",
-                             use_container_width=True):
-                    choose_folder(h["rel"])
+            with st.container(height=min(60 + 52 * len(hits[:8]), 300), border=False):
+                for h in hits[:8]:
+                    if st.button(f"{h['rel']}  —  {count_label(h)}", key=f"hit-{h['rel']}", icon=":material/folder:",
+                                 use_container_width=True):
+                        choose_folder(h["rel"])
         with st.expander("폴더 둘러보기", icon=":material/travel_explore:"):
             cur = st.session_state.get("browse_rel", "")
             data = api("GET", "/api/v1/folders", params={"rel": cur}) or {}
             here = data.get("rel", "")
-            st.caption("내 폴더" + (f" / {here}" if here else ""))
-            if data.get("parent") is not None and st.button("위 폴더로", key="browse-up", icon=":material/arrow_upward:"):
+            st.markdown(f"**지금 보고 있는 폴더:** {esc('내 폴더' + (' / ' + here if here else ''))}  \n"
+                        f"<span style='color:var(--sub)'>{count_label(data)}</span>", unsafe_allow_html=True)
+            c1, c2 = st.columns([1, 2])
+            if data.get("parent") is not None and c1.button("위 폴더로", key="browse-up", icon=":material/arrow_upward:",
+                                                           use_container_width=True):
                 st.session_state["browse_rel"] = data["parent"]
                 st.rerun()
-            if here and st.button(f"이 폴더 정리하기 (파일 {data.get('files', 0)}개)", key="browse-pick", type="primary",
+            if here and c2.button("이 폴더 정리하기", key="browse-pick", type="primary",
                                   icon=":material/check:", use_container_width=True):
                 choose_folder(here)
             dirs = data.get("dirs", [])
+            st.markdown('<div class="fs-sec" style="font-size:.9rem;margin:12px 0 6px">안에 있는 폴더</div>',
+                        unsafe_allow_html=True)
             if not dirs:
                 st.caption("안에 다른 폴더가 없어요.")
-            for d in dirs[:60]:
-                if st.button(f"{d['name']}  ·  파일 {d['files']}개", key=f"dir-{d['rel']}", icon=":material/folder:",
-                             use_container_width=True):
-                    st.session_state["browse_rel"] = d["rel"]
-                    st.rerun()
+            else:
+                st.caption("누르면 그 폴더 안으로 들어가요.")
+                with st.container(height=min(20 + 52 * len(dirs), 360), border=False):   # 많으면 이 안에서 스크롤
+                    for d in dirs[:200]:
+                        if st.button(f"{d['name']}  —  {count_label(d)}", key=f"dir-{d['rel']}", icon=":material/folder:",
+                                     use_container_width=True):
+                            st.session_state["browse_rel"] = d["rel"]
+                            st.rerun()
 
 with tab_cfg:
     heading("설정", "바꾼 내용은 다음에 '폴더 살펴보기'를 누를 때부터 적용돼요.")
@@ -739,12 +757,12 @@ with tab_cfg:
                     st.toast("저장했어요. 다음 '폴더 살펴보기'부터 적용돼요.")
                     st.rerun()
     with right:
-        dev_status()
         folder_picker()
-        if cfg.get("demo_reset_available"):
-            with st.container(border=True, key="card-4"):
+        with st.expander("개발자용", icon=":material/code:"):
+            dev_status()
+            if cfg.get("demo_reset_available"):
                 st.markdown('<div class="fs-sec">연습 폴더</div>', unsafe_allow_html=True)
-                st.caption("연습용 파일을 처음 상태로 되돌려요.")
+                st.caption("발표 시연·리허설용: 연습 폴더를 처음 상태로 되돌려요.")
                 if st.button("연습 폴더 초기화", use_container_width=True):
                     res = api("POST", "/api/v1/demo/reset", timeout=120)
                     if res is not None:
@@ -752,10 +770,8 @@ with tab_cfg:
                             st.session_state.pop(key, None)
                         st.toast(f"연습용 파일 {res.get('copied', 0)}개를 다시 넣었어요.")
                         st.rerun()
-        with st.container(border=True, key="card-5"):
             st.markdown('<div class="fs-sec">KNIME 실습용 데이터</div>', unsafe_allow_html=True)
-            st.caption("파일 정보와 분류 결과를 표(CSV)로 내려받아요. KNIME 실습에 쓸 수 있고, AI를 새로 부르지 않아요. "
-                       "사용법은 `knime/README.md`에 있어요.")
+            st.caption("파일 정보와 분류 결과를 표(CSV)로 내려받아요. AI를 새로 부르지 않아요. 사용법은 `knime/README.md`.")
             if st.button("CSV 만들기", use_container_width=True):
                 with st.spinner("파일을 읽는 중이에요… 사진이 많으면 조금 걸려요."):
                     data = api("GET", "/api/v1/export/knime.csv", timeout=300)
@@ -764,5 +780,5 @@ with tab_cfg:
             if st.session_state.get("knime_csv"):
                 st.download_button("knime_files.csv 내려받기", data=st.session_state["knime_csv"],
                                    file_name="knime_files.csv", mime="text/csv", use_container_width=True)
-        st.markdown(f'<p class="fs-lead" style="margin-top:8px">개발자용: <a href="{PUBLIC_API_URL}/docs" '
-                    f'target="_blank">API 문서 (/docs)</a></p>', unsafe_allow_html=True)
+            st.markdown(f'<p class="fs-lead" style="margin-top:8px"><a href="{PUBLIC_API_URL}/docs" '
+                        f'target="_blank">API 문서 (/docs)</a></p>', unsafe_allow_html=True)

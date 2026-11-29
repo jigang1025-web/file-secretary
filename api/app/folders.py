@@ -106,6 +106,11 @@ def _count_files(path: Path) -> int:
     return n
 
 
+def _count_dirs(path: Path) -> int:
+    """보여 줄 수 있는 하위 폴더 수 (숨김·프로그램 폴더 제외)."""
+    return len(_subdirs(path))
+
+
 def _subdirs(path: Path) -> list[os.DirEntry]:
     try:
         with os.scandir(path) as it:
@@ -122,8 +127,8 @@ def list_dirs(rel: str = "") -> dict:
     clean = "/".join(path.relative_to(base).parts)
     parent = "/".join(PurePosixPath(clean).parts[:-1]) if clean else None
     dirs = [{"name": e.name, "rel": f"{clean}/{e.name}" if clean else e.name,
-             "files": _count_files(Path(e.path))} for e in _subdirs(path)]
-    return {"rel": clean, "parent": parent, "files": _count_files(path), "dirs": dirs}
+             "files": _count_files(Path(e.path)), "folders": _count_dirs(Path(e.path))} for e in _subdirs(path)]
+    return {"rel": clean, "parent": parent, "files": _count_files(path), "folders": len(dirs), "dirs": dirs}
 
 
 def search_dirs(q: str, limit: int = 30, max_depth: int = 5, time_limit: float = 4.0) -> list[dict]:
@@ -141,7 +146,7 @@ def search_dirs(q: str, limit: int = 30, max_depth: int = 5, time_limit: float =
             child = Path(e.path)
             if needle in e.name.lower():
                 rel = "/".join(child.relative_to(base).parts)
-                found.append({"name": e.name, "rel": rel, "files": _count_files(child)})
+                found.append({"name": e.name, "rel": rel, "files": _count_files(child), "folders": _count_dirs(child)})
                 if len(found) >= limit:
                     break
             if depth + 1 < max_depth:
