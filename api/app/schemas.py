@@ -19,11 +19,21 @@ class SettingsIn(BaseModel):
 
 
 class SettingsOut(SettingsIn):
-    target_dir: str
+    target_dir: str                      # 화면에 보여 줄 정리 폴더 경로 (내 컴퓨터 기준)
+    target_rel: str = ""                 # 사용자 폴더 안에서 고른 폴더 (비면 기본 폴더)
+    is_default_folder: bool = True       # 기본 폴더(보통 연습 폴더)를 쓰는 중인가
+    browse_enabled: bool = False         # 설정에서 폴더를 고를 수 있는가 (사용자 폴더가 연결됐는가)
     llm_mode: str
-    gemini_model: str
+    gemini_model: str                    # 설정한 기본 모델
+    ai_model: str = ""                   # 마지막으로 실제 답한 모델 (예비 모델이면 기본 모델과 다름)
+    ai_model_at: datetime | None = None
     ocr_enabled: bool
     demo_reset_available: bool
+    examples: list[str] = Field(default_factory=list)   # 찾기 화면의 예시 질문 (감시 데몬이 미리 검색해 둠)
+
+
+class FolderIn(BaseModel):
+    rel: str = Field("", max_length=1024, description="사용자 폴더 안의 상대 경로. 비우면 기본 폴더(연습 폴더)로")
 
 
 class PlanCreate(BaseModel):

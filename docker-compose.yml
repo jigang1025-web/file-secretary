@@ -5,7 +5,9 @@
 #   web : Streamlit 대시보드 → http://localhost:8501
 #   watcher : 폴더 감시 데몬 (새 파일을 미리 Gemini로 분석해 저장 → '살펴보기'가 바로 끝남)
 # 세 컨테이너는 secretary-net(bridge) 네트워크로 연결되어 서비스 이름(db, api)으로 서로를 찾는다.
-# 정리할 폴더는 .env의 HOST_TARGET_DIR (처음에는 연습 폴더 ./demo/inbox)를 api 컨테이너의 /data/target 에 연결한다.
+# 기본 정리 폴더는 .env의 HOST_TARGET_DIR (처음에는 연습 폴더 ./demo/inbox) → /data/target
+# .env에 HOST_HOME_DIR(예: C:/Users/내아이디)를 적으면 내 사용자 폴더를 /data/home에 연결해,
+# 설정 화면에서 그 안의 폴더를 골라 정리 폴더를 바꿀 수 있다 (.env를 다시 고치지 않아도 됨).
 # =============================================================================
 services:
   db:
@@ -39,8 +41,12 @@ services:
       TARGET_DIR: /data/target
       SAMPLES_DIR: /app/samples
       TZ: Asia/Seoul
+      BROWSE_ROOT: ${HOST_HOME_DIR:+/data/home}          # HOST_HOME_DIR가 있을 때만 폴더 고르기 켜짐
+      HOST_HOME_LABEL: ${HOST_HOME_DIR:-}
+      HOST_TARGET_LABEL: ${HOST_TARGET_DIR:-./demo/inbox}
     volumes:
-      - ${HOST_TARGET_DIR:-./demo/inbox}:/data/target   # 정리할 폴더 (bind mount)
+      - ${HOST_TARGET_DIR:-./demo/inbox}:/data/target   # 기본 정리 폴더 (bind mount)
+      - ${HOST_HOME_DIR:-./demo/home}:/data/home        # 내 사용자 폴더 (설정에서 정리 폴더를 고르는 범위)
       - ./demo/samples:/app/samples:ro                   # 연습 폴더 초기화용 샘플 (읽기 전용)
     # 127.0.0.1에만 열어 같은 와이파이의 다른 사람이 접속하지 못하게 한다 (0.0.0.0은 외부 공격 표면)
     ports:
@@ -65,10 +71,12 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-secretary}:${POSTGRES_PASSWORD:-secretary}@db:5432/${POSTGRES_DB:-secretary}
       TARGET_DIR: /data/target
       TZ: Asia/Seoul
+      BROWSE_ROOT: ${HOST_HOME_DIR:+/data/home}
       # 백그라운드 작업이라 서두를 필요가 없다 → AI 분석 시간 제한을 넉넉하게
       LLM_TOTAL_BUDGET_SECONDS: ${WATCH_LLM_BUDGET_SECONDS:-300}
     volumes:
       - ${HOST_TARGET_DIR:-./demo/inbox}:/data/target   # api와 같은 폴더를 본다
+      - ${HOST_HOME_DIR:-./demo/home}:/data/home
     # 웹 서버가 없으므로 '최근에 살아 있다는 표시(heartbeat) 파일이 갱신됐는가'로 상태 확인
     healthcheck:
       test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(0 if time.time()-os.path.getmtime('/tmp/watcher.heartbeat')<120 else 1)"]

@@ -343,10 +343,25 @@ def panel(title: str, right: str, body: str) -> str:
 health = api("GET", "/health") or {}
 cfg = api("GET", "/api/v1/settings") or {}
 is_gemini = cfg.get("llm_mode") == "gemini"
+# 찾기 화면의 예시 질문: 어느 폴더에나 맞는 말 (서버 설정과 같아야 감시 데몬이 미리 검색해 둔 답이 바로 나온다)
+EXAMPLES = cfg.get("examples") or ["과제·시험 공지", "영수증·결제 내역", "발표 자료", "최근에 받은 사진"]
 
 
 def pill(text: str, dot: str = "", title: str = "") -> str:
     return f'<div class="fs-pill" title="{esc(title)}"><span class="fs-dot {dot}"></span>{esc(text)}</div>'
+
+
+def ai_pill(c: dict) -> str:
+    """지금 쓰는 AI 모델: 마지막으로 실제 답한 모델 (한도 때문에 예비 모델로 바뀌면 글자도 바뀐다)."""
+    if c.get("llm_mode") != "gemini":
+        return pill("AI 꺼짐 · 규칙 기반", "off")
+    primary, used = c.get("gemini_model", ""), c.get("ai_model") or ""
+    if not used:
+        return pill(f"AI · {primary}", "", "아직 이 모델로 답을 받은 적이 없어요")
+    when = kst(c.get("ai_model_at"))
+    if used != primary:
+        return pill(f"AI · {used} (예비)", "busy", f"기본 모델({primary}) 한도로 예비 모델 사용 · 마지막 답 {when}")
+    return pill(f"AI · {used}", "", f"마지막 답 {when}")
 
 
 def watcher_pill(w: dict) -> str:
@@ -420,10 +435,13 @@ def start_view() -> None:
             if st.button("폴더 살펴보기", type="primary", disabled=loose == 0, use_container_width=True):
                 start_scan()
             if loose == 0:
-                st.caption("정리할 파일이 없어요. 설정 탭에서 '연습 폴더 초기화'를 누르면 연습용 파일이 들어와요.")
+                if cfg.get("demo_reset_available"):
+                    st.caption("정리할 파일이 없어요. 설정 탭에서 '연습 폴더 초기화'를 누르면 연습용 파일이 들어와요.")
+                else:
+                    st.caption("정리할 파일이 없어요. 새 파일이 들어오면 자동으로 미리 읽어 둘게요.")
     with right:
         tree = api("GET", "/api/v1/tree", params={"depth": 1}) or {}
-        st.markdown(panel("정리 전", f"{loose}개", render_tree(tree_from_api(tree), "정리 폴더", max_files=12)),
+        st.markdown(panel("지금 폴더", f"정리할 파일 {loose}개", render_tree(tree_from_api(tree), "정리 폴더", max_files=12)),
                     unsafe_allow_html=True)
 
 
@@ -431,12 +449,12 @@ def start_view() -> None:
 def dev_status() -> None:
     """개발자용 서비스 상태 (사용자 화면에는 보이지 않고 설정 탭에만). 몇 초마다 저절로 갱신."""
     w = api("GET", "/api/v1/watcher") or {}
+    live = api("GET", "/api/v1/settings") or cfg   # 예비 모델로 바뀌면 바로 보이도록 매번 새로 읽는다
     with st.container(border=True, key="card-dev"):
         st.markdown('<div class="fs-sec">서비스 상태 (개발자용)</div>'
                     '<div class="fs-pills" style="margin:0 0 10px 0;justify-content:flex-start">'
-                    + pill(f"Gemini · {cfg.get('gemini_model', '')}" if is_gemini else "AI 꺼짐 · 규칙 기반", "" if is_gemini else "off")
+                    + ai_pill(live)
                     + watcher_pill(w)
-                    + pill("OCR " + ("켜짐" if cfg.get("ocr_enabled") else "꺼짐"), "" if cfg.get("ocr_enabled") else "off")
                     + "</div>", unsafe_allow_html=True)
 
 
@@ -459,7 +477,7 @@ with tab_clean:
         with right:
             with st.container(border=True, key="card-1"):
                 st.markdown('<div class="fs-sec">다음 할 일</div>', unsafe_allow_html=True)
-                note("이제 <b>찾기</b> 탭에서 '기말 프로젝트 공지'처럼 말로 찾아보세요.", "acc")
+                note(f"이제 <b>찾기</b> 탭에서 '{esc(EXAMPLES[0])}'처럼 말로 찾아보세요.", "acc")
                 if st.button("방금 정리 되돌리기", type="primary", use_container_width=True):
                     res = api("POST", f"/api/v1/batches/{batch['id']}/undo")
                     if res is not None:
@@ -563,7 +581,6 @@ with tab_clean:
 # ---------------------------------------------------------------------------
 # 2. 찾기
 # ---------------------------------------------------------------------------
-EXAMPLES = ["기말 프로젝트 공지", "카페 와이파이 비밀번호", "이번 달 영수증", "자료구조 시험 범위"]
 
 
 def use_example() -> None:
@@ -587,7 +604,7 @@ with tab_find:
             with st.form("search-form", border=False):
                 c1, c2 = st.columns([6, 1], vertical_alignment="center")
                 q = c1.text_input("검색어", key="query", label_visibility="collapsed",
-                                  placeholder="예: 교수님이 보낸 기말 프로젝트 공지 찾아줘")
+                                  placeholder="예: 지난주에 받은 과제 안내 찾아줘")
                 submitted = c2.form_submit_button("찾기", type="primary", use_container_width=True)
         st.pills("예시 질문", EXAMPLES, key="example", on_change=use_example, label_visibility="collapsed")
 
@@ -646,6 +663,57 @@ with tab_log:
 # ---------------------------------------------------------------------------
 # 4. 설정
 # ---------------------------------------------------------------------------
+def choose_folder(rel: str) -> None:
+    with st.spinner("정리 폴더를 바꾸는 중이에요… 이미 정리된 파일도 찾을 수 있게 목록을 만들어요."):
+        res = api("PUT", "/api/v1/folder", json={"rel": rel}, timeout=300)
+    if res is not None:
+        for key in ("plan", "batch", "search", "knime_csv", "folder_q"):
+            st.session_state.pop(key, None)
+        st.toast("정리 폴더를 바꿨어요.")
+        st.rerun()
+
+
+def folder_picker() -> None:
+    """정리 폴더: 이름으로 찾거나 폴더를 둘러보며 고른다 (내 사용자 폴더 안에서)."""
+    with st.container(border=True, key="card-3"):
+        st.markdown('<div class="fs-sec">정리 폴더</div>', unsafe_allow_html=True)
+        st.code(cfg.get("target_dir", "?"), language=None)
+        if not cfg.get("browse_enabled"):
+            st.caption("다른 폴더를 고르려면 설정 파일(`.env`)에 `HOST_HOME_DIR=C:/Users/내아이디`를 한 번 적고 "
+                       "`docker compose up -d`로 다시 시작해 주세요. 그다음부터는 여기서 바로 바꿀 수 있어요.")
+            return
+        if not cfg.get("is_default_folder") and st.button("연습 폴더로 돌아가기", icon=":material/school:",
+                                                          use_container_width=True):
+            choose_folder("")
+        q = st.text_input("폴더 이름으로 찾기", key="folder_q", placeholder="예: Downloads, file-test")
+        if q.strip():
+            hits = api("GET", "/api/v1/folders/search", params={"q": q.strip()}, timeout=30) or []
+            if not hits:
+                st.caption("그 이름의 폴더를 찾지 못했어요.")
+            for h in hits[:8]:
+                if st.button(f"{h['rel']}  ·  파일 {h['files']}개", key=f"hit-{h['rel']}", icon=":material/folder:",
+                             use_container_width=True):
+                    choose_folder(h["rel"])
+        with st.expander("폴더 둘러보기", icon=":material/travel_explore:"):
+            cur = st.session_state.get("browse_rel", "")
+            data = api("GET", "/api/v1/folders", params={"rel": cur}) or {}
+            here = data.get("rel", "")
+            st.caption("내 폴더" + (f" / {here}" if here else ""))
+            if data.get("parent") is not None and st.button("위 폴더로", key="browse-up", icon=":material/arrow_upward:"):
+                st.session_state["browse_rel"] = data["parent"]
+                st.rerun()
+            if here and st.button(f"이 폴더 정리하기 (파일 {data.get('files', 0)}개)", key="browse-pick", type="primary",
+                                  icon=":material/check:", use_container_width=True):
+                choose_folder(here)
+            dirs = data.get("dirs", [])
+            if not dirs:
+                st.caption("안에 다른 폴더가 없어요.")
+            for d in dirs[:60]:
+                if st.button(f"{d['name']}  ·  파일 {d['files']}개", key=f"dir-{d['rel']}", icon=":material/folder:",
+                             use_container_width=True):
+                    st.session_state["browse_rel"] = d["rel"]
+                    st.rerun()
+
 with tab_cfg:
     heading("설정", "바꾼 내용은 다음에 '폴더 살펴보기'를 누를 때부터 적용돼요.")
     left, right = st.columns([3, 2], gap="large")
@@ -672,11 +740,7 @@ with tab_cfg:
                     st.rerun()
     with right:
         dev_status()
-        with st.container(border=True, key="card-3"):
-            st.markdown('<div class="fs-sec">정리 폴더</div>', unsafe_allow_html=True)
-            st.code(cfg.get("target_dir", "?"), language=None)
-            st.caption("다른 폴더를 정리하려면 설정 파일(`.env`)의 `HOST_TARGET_DIR`를 고친 뒤 `docker compose up -d`로 다시 시작해 주세요. "
-                       "(Windows 예: `HOST_TARGET_DIR=C:/Users/내아이디/Downloads`)")
+        folder_picker()
         if cfg.get("demo_reset_available"):
             with st.container(border=True, key="card-4"):
                 st.markdown('<div class="fs-sec">연습 폴더</div>', unsafe_allow_html=True)

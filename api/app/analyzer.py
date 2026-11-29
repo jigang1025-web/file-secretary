@@ -385,6 +385,8 @@ def _call_gemini(parts: list[dict], system: str, schema: dict, model: str | None
 
 # 마지막으로 성공한 모델. 기본 모델이 붐비면 다음 묶음부터는 이 모델로 바로 보낸다.
 _active_model: str | None = None
+# Gemini가 답할 때마다 그 모델 이름으로 부른다 (db.init_db가 DB에 적는 함수를 넣는다 → 화면에 '지금 쓰는 AI' 표시)
+model_listener: Callable[[str], None] | None = None
 
 _TRANSIENT_MARKERS = ("503", "429", "500", "502", "504", "unavailable", "resource_exhausted",
                       "high demand", "overloaded", "rate limit", "timed out", "timeout",
@@ -541,6 +543,11 @@ def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: floa
             if model != _active_model:
                 log.info("Gemini 모델 %s 사용", model)
             _active_model = model
+            if model_listener:
+                try:
+                    model_listener(model)
+                except Exception:  # noqa: BLE001
+                    pass
             return text
         if not waits:   # 쓸 수 있는 모델이 모두 실패함
             if last is None:

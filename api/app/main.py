@@ -31,10 +31,10 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import demo, knime_export, mover, planner, shellscript
+from . import demo, folders, knime_export, mover, planner, shellscript
 from .config import settings
-from .db import Batch, FileRecord, Plan, PlanItem, WatcherStatus, get_app_settings, get_session, init_db
-from .schemas import (BatchOut, FileOut, PlanCreate, PlanItemOut, PlanItemUpdate, PlanOut, PlanSummary,
+from .db import AiStatus, Batch, FileRecord, Plan, PlanItem, WatcherStatus, get_app_settings, get_session, init_db
+from .schemas import (BatchOut, FileOut, FolderIn, PlanCreate, PlanItemOut, PlanItemUpdate, PlanOut, PlanSummary,
                       SearchHit, SearchOut, SettingsIn, SettingsOut, StatsOut, TreeNode, WatcherOut)
 from .search import search as run_search
 from .security import check_file_link, require_api_key
@@ -42,10 +42,21 @@ from .security import check_file_link, require_api_key
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
-def target_root() -> Path:
-    root = settings.target_dir.resolve()
+def target_root(session: Session) -> Path:
+    """지금 정리 폴더 (설정에서 고른 폴더, 없으면 기본 폴더)."""
+    root = folders.current_root(session)
     if not root.is_dir():
         raise HTTPException(status_code=500, detail=f"정리 폴더가 없습니다: {root} (.env의 HOST_TARGET_DIR 확인)")
+    return root
+
+
+def _saved_root(saved: str, session: Session) -> Path:
+    """계획·기록을 만든 그 정리 폴더 (폴더를 바꾼 뒤에도 엉뚱한 곳에서 옮기거나 되돌리지 않게)."""
+    if not saved:
+        return target_root(session)
+    root = Path(saved)
+    if not root.is_dir():
+        raise HTTPException(status_code=409, detail="이 기록을 만든 정리 폴더가 없어졌습니다.")
     return root
 
 
@@ -78,15 +89,24 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_key)])
 # ---------------------------------------------------------------------------
 def _settings_out(session: Session) -> SettingsOut:
     cfg = get_app_settings(session)
-    root = settings.target_dir.resolve()
+    root = folders.current_root(session)
+    is_default = root == settings.target_dir.resolve()
+    ai = session.get(AiStatus, 1)
+    ai_at = None
+    if ai and ai.updated_at:
+        ai_at = ai.updated_at if ai.updated_at.tzinfo else ai.updated_at.replace(tzinfo=timezone.utc)
     return SettingsOut(
         courses=cfg.courses or [], name_pattern=planner.normalize_pattern(cfg.name_pattern), analyze_images=cfg.analyze_images,
         extra_sensitive_keywords=cfg.extra_sensitive_keywords or [],
-        keep_good_names=cfg.keep_good_names if cfg.keep_good_names is not None else True, target_dir=str(root),
+        keep_good_names=cfg.keep_good_names if cfg.keep_good_names is not None else True,
+        target_dir=folders.label(session), target_rel="" if is_default else (cfg.target_rel or ""),
+        is_default_folder=is_default, browse_enabled=folders.browse_root() is not None,
         llm_mode=settings.effective_llm_mode, gemini_model=settings.gemini_model,
+        ai_model=(ai.model if ai else "") or "", ai_model_at=ai_at,
         ocr_enabled=settings.ocr_enabled,
-        demo_reset_available=(settings.samples_dir / "manifest.json").exists()
-        and root.is_dir() and demo.is_resettable(root))
+        demo_reset_available=is_default and (settings.samples_dir / "manifest.json").exists()
+        and root.is_dir() and demo.is_resettable(root),
+        examples=list(settings.warm_queries))
 
 
 @router.get("/settings", response_model=SettingsOut, tags=["settings"])
@@ -120,7 +140,7 @@ def _get_plan(session: Session, plan_id: int) -> Plan:
 @router.post("/plans", response_model=PlanOut, status_code=status.HTTP_201_CREATED, tags=["plans"])
 def create_plan(body: PlanCreate | None = None, session: Session = Depends(get_session)):
     """정리 폴더 맨 위의 파일을 살펴보고 정리 계획을 만든다. 파일은 아직 옮기지 않는다."""
-    root = target_root()
+    root = target_root(session)
     for old in session.scalars(select(Plan).where(Plan.status == "draft")).all():
         old.status = "cancelled"  # 적용하지 않은 예전 계획은 취소
     session.commit()
@@ -177,7 +197,7 @@ def cancel_plan(plan_id: int, session: Session = Depends(get_session)):
 def apply_plan(plan_id: int, session: Session = Depends(get_session)):
     plan = _get_plan(session, plan_id)
     try:
-        return mover.apply_plan(session, plan, target_root())
+        return mover.apply_plan(session, plan, _saved_root(plan.root, session))
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -216,7 +236,7 @@ def undo(batch_id: int, session: Session = Depends(get_session)):
     if batch is None:
         raise HTTPException(status_code=404, detail=f"{batch_id}번 기록이 없습니다.")
     try:
-        return mover.undo_batch(session, batch, target_root())
+        return mover.undo_batch(session, batch, _saved_root(batch.root, session))
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -227,7 +247,7 @@ def undo(batch_id: int, session: Session = Depends(get_session)):
 @router.get("/files", response_model=list[FileOut], tags=["files"])
 def list_files(category: str | None = None, course: str | None = None,
                limit: int = Query(200, ge=1, le=5000), session: Session = Depends(get_session)):
-    stmt = select(FileRecord).order_by(FileRecord.id.desc()).limit(limit)
+    stmt = select(FileRecord).where(FileRecord.root == folders.root_key(session)).order_by(FileRecord.id.desc()).limit(limit)
     if category:
         stmt = stmt.where(FileRecord.category == category)
     if course:
@@ -240,7 +260,7 @@ def _file_path(file_id: int, session: Session) -> Path:
     if rec is None:
         raise HTTPException(status_code=404, detail="파일 기록이 없습니다.")
     try:
-        path = planner.safe_join(target_root(), rec.path_rel)
+        path = planner.safe_join(Path(rec.root) if rec.root else target_root(session), rec.path_rel)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not path.is_file():
@@ -285,19 +305,20 @@ def _tree(path: Path, root: Path, depth: int, budget: list[int]) -> TreeNode:
 
 
 @router.get("/tree", response_model=TreeNode, tags=["system"])
-def tree(depth: int = Query(3, ge=1, le=6)):
-    root = target_root()
+def tree(depth: int = Query(3, ge=1, le=6), session: Session = Depends(get_session)):
+    root = target_root(session)
     return _tree(root, root, depth, [500])
 
 
 @router.get("/stats", response_model=StatsOut, tags=["system"])
 def stats(session: Session = Depends(get_session)):
-    root = target_root()
+    root = target_root(session)
+    here = FileRecord.root == str(root)
     loose = sum(1 for p in root.iterdir() if p.is_file() and not p.name.startswith("."))
-    rows = session.execute(select(FileRecord.category, func.count()).group_by(FileRecord.category)).all()
-    organized = session.scalar(select(func.count()).select_from(FileRecord).where(FileRecord.path_rel.contains("/")))
+    rows = session.execute(select(FileRecord.category, func.count()).where(here).group_by(FileRecord.category)).all()
+    organized = session.scalar(select(func.count()).select_from(FileRecord).where(here, FileRecord.path_rel.contains("/")))
     last = session.scalar(select(Batch.id).order_by(Batch.id.desc()).limit(1))
-    return StatsOut(target_dir=str(root), loose_files=loose, organized_files=organized or 0,
+    return StatsOut(target_dir=folders.label(session), loose_files=loose, organized_files=organized or 0,
                     by_category={c: n for c, n in rows}, last_batch_id=last)
 
 
@@ -305,7 +326,7 @@ def stats(session: Session = Depends(get_session)):
 def export_knime(session: Session = Depends(get_session)):
     """KNIME 실습용 CSV: 정리 폴더의 파일마다 이름 특징·규칙 분류·Gemini 분류(저장된 것)·정답(연습 폴더).
     Gemini를 새로 부르지 않는다."""
-    root = target_root()
+    root = target_root(session)
     cfg = get_app_settings(session)
     answers = knime_export.load_answers(settings.samples_dir / "answers.csv")
     text = knime_export.to_csv(knime_export.build_rows(session, root, cfg, answers))
@@ -336,18 +357,65 @@ def watcher_status(session: Session = Depends(get_session)):
 def demo_reset(session: Session = Depends(get_session)):
     """연습 폴더를 '정리 전' 상태로 되돌린다 (발표 리허설용). 진짜 폴더에서는 동작하지 않는다."""
     root = settings.target_dir.resolve()
+    if folders.current_root(session) != root:
+        raise HTTPException(status_code=409, detail="연습 폴더를 쓰는 중일 때만 초기화할 수 있습니다.")
     try:
         count = demo.reset_demo(root, settings.samples_dir)
     except demo.NotDemoFolder as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    # 연습 폴더 기준의 기록은 의미가 없어지므로 비운다
+    # 연습 폴더 기준의 기록은 의미가 없어지므로 비운다 (다른 정리 폴더의 기록은 그대로)
     for model in (FileRecord, Batch, Plan):
-        for row in session.scalars(select(model)).all():
+        for row in session.scalars(select(model).where(model.root == str(root))).all():
             session.delete(row)
     session.commit()
     return {"copied": count}
+
+
+# ---------------------------------------------------------------------------
+# 정리 폴더 고르기
+# ---------------------------------------------------------------------------
+def _folder_error(exc: folders.FolderError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/folders", tags=["folders"])
+def browse_folders(rel: str = Query("", max_length=1024)):
+    """내 사용자 폴더 안의 하위 폴더 목록 (설정 화면의 폴더 탐색)."""
+    try:
+        return folders.list_dirs(rel)
+    except folders.FolderError as exc:
+        raise _folder_error(exc) from exc
+
+
+@router.get("/folders/search", tags=["folders"])
+def find_folders(q: str = Query(..., min_length=1, max_length=100)):
+    """폴더 이름으로 찾기."""
+    if folders.browse_root() is None:
+        raise HTTPException(status_code=400, detail="폴더 고르기가 꺼져 있습니다 (.env의 HOST_HOME_DIR 확인).")
+    return folders.search_dirs(q)
+
+
+@router.put("/folder", response_model=SettingsOut, tags=["folders"])
+def choose_folder(body: FolderIn, session: Session = Depends(get_session)):
+    """정리 폴더를 바꾼다. 비우면 기본 폴더(연습 폴더)로. 바꾼 폴더에 이미 정리된 파일은 저장된 분석으로 색인한다."""
+    cfg = get_app_settings(session)
+    if body.rel.strip():
+        try:
+            root = folders.resolve_rel(body.rel)
+        except folders.FolderError as exc:
+            raise _folder_error(exc) from exc
+        cfg.target_rel = "/".join(root.relative_to(folders.browse_root()).parts)
+    else:
+        root = settings.target_dir.resolve()
+        cfg.target_rel = ""
+    for old in session.scalars(select(Plan).where(Plan.status == "draft")).all():
+        old.status = "cancelled"   # 다른 폴더에서 만든 계획은 쓰지 않는다
+    session.commit()
+    if root.is_dir():
+        planner.reindex_existing(session, root, cfg)
+    return _settings_out(session)
 
 
 app.include_router(router)
