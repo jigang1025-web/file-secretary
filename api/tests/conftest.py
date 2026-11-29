@@ -85,6 +85,7 @@ class FakeGemini:
         self.error_headers: dict[str, str] = {}
         self.file_responder = self.default_files
         self.search_responder = self.default_search
+        self.folder_responder = self.default_folders
 
     @staticmethod
     def texts(body: dict) -> str:
@@ -100,8 +101,14 @@ class FakeGemini:
     def default_search(ids: list[int], body: dict) -> dict:
         return {"answer": "찾았습니다.", "results": [{"id": ids[0], "reason": "가장 비슷함"}] if ids else []}
 
+    @staticmethod
+    def default_folders(indexes: list[int], body: dict) -> dict:
+        return {"files": []}   # 기본: 바꿀 것 없음
+
     def respond(self, body: dict) -> dict:
         text = self.texts(body)
+        if "폴더 이름 맞추기" in body.get("system_instruction", ""):
+            return self.folder_responder([int(x) for x in re.findall(r"\[항목 index=(\d+)\]", text)], body)
         if "검색 비서" in body.get("system_instruction", ""):
             ids = [int(x) for x in re.findall(r"id=(\d+)", text)]
             return self.search_responder(ids, body)
@@ -149,6 +156,7 @@ def fake_gemini(app_env, monkeypatch):
     monkeypatch.setattr(settings, "llm_cache", False)  # 저장 결과 재사용은 해당 테스트에서만
     monkeypatch.setattr(settings, "llm_concurrency", 1)  # 요청 순서를 검사하는 테스트를 위해 기본은 차례로
     monkeypatch.setattr(settings, "gemini_fallback_models", [])  # 예비 모델은 해당 테스트에서만
+    monkeypatch.setattr(settings, "llm_consolidate", False)  # 폴더 이름 맞추기 호출은 해당 테스트에서만
     from app import analyzer
     monkeypatch.setattr(analyzer, "_active_model", None)
     analyzer.reset_gate()

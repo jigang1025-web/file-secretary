@@ -14,11 +14,11 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from datetime import date
-from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
@@ -27,10 +27,14 @@ from .config import settings
 log = logging.getLogger(__name__)
 
 # 프롬프트·결과 형식을 바꾸면 올려서 저장된 분석 결과(analysis_cache)를 새로 받게 한다
-CACHE_VERSION = 3  # 2: name_ok 추가, 3: 과목명을 AI가 스스로 짓기
+CACHE_VERSION = 4  # 2: name_ok 추가, 3: 과목명을 AI가 스스로 짓기, 4: 주제 폴더(topic) 추가
 
 CATEGORIES = ["수업", "문서", "개인서류", "영수증·결제", "사진", "스크린샷", "영상·음성", "설치파일",
               "압축파일", "기타"]
+# 내용과 상관없이 정해진 폴더로 보내는 분류 (설치 파일·압축 파일은 내용으로 묶기 어렵다)
+FIXED_FOLDER_CATEGORIES = {"설치파일", "압축파일"}
+# 주제 폴더 이름으로 쓰기에는 너무 막연한 이름 → 쓰지 않고 분류 이름으로 대신한다
+GENERIC_TOPICS = {"문서", "파일", "자료", "기타", "일반", "기타 문서", "개인서류", "수업", "미분류", "참고자료"}
 
 RECEIPT_WORDS = re.compile(r"영수증|결제|주문|구매|카드승인|거래명세|invoice|receipt", re.I)
 # 사진으로 찍은 영수증은 OCR이 단어를 끊어 읽는 경우가 많아 단서를 더 넓게 본다
@@ -62,6 +66,7 @@ class Insight:
     summary: str = ""
     keywords: list[str] = field(default_factory=list)
     name_ok: bool = False          # 원래 파일 이름만 봐도 무슨 파일인지 알 수 있는가
+    topic: str = ""                # 수업이 아닌 파일의 주제 폴더 (예: 'CCC 동아리', '학사'). 비면 분류 이름을 쓴다
     source: str = "mock"           # gemini | mock | fallback | rule
     error: str | None = None
 
@@ -104,6 +109,12 @@ def clean_course(value: str) -> str:
     value = re.sub(r'[\\/:*?"<>|\r\n\t]', " ", value or "")
     value = re.sub(r"\s+", " ", value).strip(" ._-")
     return "" if value in ("수업", "강의", "기타", "과목") else value[:20]
+
+
+def clean_topic(value: str) -> str:
+    """AI가 지은 주제 폴더 이름 다듬기. 막연한 이름('문서', '기타' 등)이면 빈 문자열."""
+    value = clean_course(value)
+    return "" if value in GENERIC_TOPICS or value in CATEGORIES else value
 
 
 def normalize_course(value: str, courses: dict[str, list[str]], allow_new: bool = True) -> str:
@@ -236,6 +247,7 @@ class _FileInsight(BaseModel):
     index: int
     category: str
     course: str = ""
+    topic: str = ""
     title: str = ""
     date: str = ""
     summary: str = ""
@@ -259,6 +271,8 @@ INSIGHT_SCHEMA = {
                     "category": {"type": "string", "enum": CATEGORIES},
                     "course": {"type": "string",
                                "description": "Course name: reuse the exact existing course folder name if it is the same course, otherwise a short official course name from the content; empty if not class material"},
+                    "topic": {"type": "string",
+                              "description": "For non-class files: short Korean topic folder name (activity, club, project, organization, task). Reuse the exact existing topic folder name if same topic. Never generic words like 문서/자료/기타. Empty for class files, installers, archives"},
                     "title": {"type": "string",
                               "description": "Korean title, 2-25 chars, no date, no course name, no \\/:*?\"<>|"},
                     "date": {"type": "string",
@@ -268,7 +282,7 @@ INSIGHT_SCHEMA = {
                     "name_ok": {"type": "boolean",
                                 "description": "true if the ORIGINAL file name alone already tells clearly what the file is"},
                 },
-                "required": ["index", "category", "course", "title", "date", "summary", "keywords", "name_ok"],
+                "required": ["index", "category", "course", "topic", "title", "date", "summary", "keywords", "name_ok"],
             },
         }
     },
@@ -288,6 +302,11 @@ SYSTEM_PROMPT = """너는 대학생의 컴퓨터 파일을 정리해 주는 '파
 2. course는 수업 자료의 과목명이다. '기존 과목 폴더'에 같은 과목이 있으면 그 이름을 글자 그대로 쓰고,
    없으면 내용에 나온 정식 과목명을 짧게 쓴다 (예: '확률과통계', '한국근현대사', '파이썬프로그래밍').
    수업 자료가 아니거나 과목을 알 수 없으면 빈 문자열로 둔다.
+   같은 과목의 파일은 형식(hwp·pdf·사진)이 달라도 같은 과목명을 쓴다.
+2-1. topic은 수업이 아닌 파일을 넣을 '주제 폴더' 이름이다. 사용자는 파일 종류보다 '무슨 일에 관한 파일인지'로 찾는다.
+   활동·동아리·단체·프로젝트·행사·업무 단위로 짧게 짓는다 (예: '학사', 'CCC 동아리', '따끌로반 선교', 'PilloSuffer', '공모전').
+   '기존 주제 폴더'에 같은 주제가 있으면 그 이름을 글자 그대로 쓴다.
+   '문서', '자료', '파일', '기타' 같은 막연한 이름은 쓰지 않는다. 수업 자료·설치파일·압축파일이거나 주제를 알 수 없으면 빈 문자열.
 3. title은 내용을 대표하는 한국어 제목 2~25자. 날짜와 과목명은 넣지 말고,
    파일 이름에 쓸 수 없는 문자(\\ / : * ? " < > |)도 쓰지 않는다. 예: '기말 프로젝트 안내', '카페 영수증'
 4. date는 내용에 적힌 대표 날짜(작성일·공지일·발행일)를 YYYY-MM-DD로. 없거나 확실하지 않으면 빈 문자열. 지어내지 않는다.
@@ -308,12 +327,14 @@ def _human_size(n: int) -> str:
     return f"{n}B"
 
 
-def build_parts(batch: list[AnalysisInput], course_names: list[str]) -> list[dict]:
+def build_parts(batch: list[AnalysisInput], course_names: list[str], topic_names: list[str] | None = None) -> list[dict]:
     """Gemini interactions API의 input 목록 (텍스트·이미지·문서 조각)."""
+    topic_names = topic_names or []
     parts: list[dict] = [{
         "type": "text",
         "text": (f"오늘 날짜: {date.today().isoformat()}\n"
                  f"기존 과목 폴더: {', '.join(course_names) if course_names else '(아직 없음)'}\n"
+                 f"기존 주제 폴더: {', '.join(topic_names) if topic_names else '(아직 없음)'}\n"
                  f"아래 {len(batch)}개 파일을 분석하세요."),
     }]
     for inp in batch:
@@ -566,9 +587,9 @@ def _make_batches(items: list[AnalysisInput]) -> list[list[AnalysisInput]]:
 
 
 def _gemini_batch(batch: list[AnalysisInput], courses: dict[str, list[str]],
-                  deadline: float | None = None) -> dict[int, Insight]:
+                  deadline: float | None = None, topics: list[str] | None = None) -> dict[int, Insight]:
     system = SYSTEM_PROMPT.format(categories=", ".join(CATEGORIES))
-    text = call_with_retry(build_parts(batch, list(courses)), system, INSIGHT_SCHEMA, deadline)
+    text = call_with_retry(build_parts(batch, list(courses), topics), system, INSIGHT_SCHEMA, deadline)
     parsed = _BatchInsights.model_validate_json(text)
     results: dict[int, Insight] = {}
     for f in parsed.files:
@@ -576,15 +597,17 @@ def _gemini_batch(batch: list[AnalysisInput], courses: dict[str, list[str]],
         course = normalize_course(f.course, courses)
         if category == "수업" and not course:
             course = ""
+        topic = "" if category == "수업" or category in FIXED_FOLDER_CATEGORIES else clean_topic(f.topic)
         results[f.index] = Insight(
-            category=category, course=course, title=clean_title(f.title), date=valid_date(f.date),
+            category=category, course=course, topic=topic, title=clean_title(f.title), date=valid_date(f.date),
             summary=(f.summary or "").strip()[:300], keywords=[k.strip() for k in f.keywords if k.strip()][:6],
             name_ok=bool(f.name_ok), source="gemini")
     return results
 
 
 def analyze(items: list[AnalysisInput], course_lines: list[str],
-            on_batch: Callable[[dict[int, Insight]], None] | None = None) -> dict[int, Insight]:
+            on_batch: Callable[[dict[int, Insight]], None] | None = None,
+            topics: list[str] | None = None) -> dict[int, Insight]:
     """파일 목록을 분석해 {index: Insight}를 돌려준다.
     on_batch: 묶음 하나가 끝날 때마다 그 결과로 부른다 (바로 저장·진행률 표시용, 호출한 스레드에서 실행)."""
     courses = parse_courses(course_lines)
@@ -595,7 +618,7 @@ def analyze(items: list[AnalysisInput], course_lines: list[str],
 
     def run(batch: list[AnalysisInput]) -> dict[int, Insight]:
         try:
-            got = _gemini_batch(batch, courses, deadline)
+            got = _gemini_batch(batch, courses, deadline, topics)
         except Exception as exc:  # noqa: BLE001 — 실패한 묶음만 규칙 기반으로 대체
             log.warning("Gemini 분석 실패 → 규칙 기반으로 대체: %s", str(exc)[:200])
             err = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -630,6 +653,77 @@ def analyze(items: list[AnalysisInput], course_lines: list[str],
                 results[inp.index] = mock_insight(inp, courses, "fallback", "AI 응답 시간 초과로 규칙 기반으로 분석")
     pool.shutdown(wait=False, cancel_futures=True)
     return results
+
+
+# ---------------------------------------------------------------------------
+# 마지막 정리: 묶음별로 따로 지은 과목·주제 폴더 이름을 전체를 보고 한 번에 맞춘다
+# ---------------------------------------------------------------------------
+@dataclass
+class FolderItem:
+    index: int
+    name: str            # 원래 파일 이름 (민감 파일은 여기에 넣지 않는다)
+    category: str
+    course: str
+    topic: str
+    title: str
+    summary: str
+
+
+class _FolderChoice(BaseModel):
+    index: int
+    course: str = ""
+    topic: str = ""
+
+
+class _FolderChoices(BaseModel):
+    files: list[_FolderChoice]
+
+
+CONSOLIDATE_SCHEMA = {
+    "type": "object",
+    "properties": {"files": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"index": {"type": "integer"},
+                       "course": {"type": "string", "description": "과목 폴더 이름 (분류=수업인 파일만, 모르면 빈 문자열)"},
+                       "topic": {"type": "string", "description": "주제 폴더 이름 (수업이 아닌 파일만, 모르면 빈 문자열)"}},
+        "required": ["index", "course", "topic"]}}},
+    "required": ["files"],
+}
+
+CONSOLIDATE_PROMPT = """너는 '파일 정리 비서'의 폴더 이름 맞추기 담당이다.
+파일들을 몇 개씩 나눠 따로 분석했기 때문에, 같은 과목·같은 주제인데 폴더 이름이 다르거나 비어 있는 경우가 있다.
+전체 목록을 보고 폴더 이름을 맞춰 JSON으로 답한다.
+
+규칙
+1. 분류가 '수업'인 파일은 course(과목 폴더)를 정한다. 같은 과목이면 글자까지 같은 이름으로 맞춘다.
+   과목이 비어 있어도 제목·요약·파일 이름으로 다른 파일과 같은 과목임이 분명하면 그 과목 이름을 넣는다.
+2. 분류가 '수업'이 아닌 파일은 topic(주제 폴더)을 정한다. 같은 활동·단체·프로젝트·행사·업무는 같은 이름으로 묶는다.
+   너무 잘게 나누지 않는다. 파일 1개짜리 주제가 여러 개 생기면 더 넓은 주제로 합친다 (예: 전공 신청·재적 → '학사').
+   '문서', '자료', '파일', '기타' 같은 막연한 이름은 쓰지 않는다.
+3. '기존 과목 폴더'·'기존 주제 폴더'에 같은 것이 있으면 그 이름을 글자 그대로 쓴다.
+4. 확실하지 않으면 지금 이름을 그대로 두고, 모르면 빈 문자열로 둔다. 지어내지 않는다.
+5. 목록의 모든 index에 답한다."""
+
+
+def consolidate_parts(items: list[FolderItem], course_names: list[str], topic_names: list[str]) -> list[dict]:
+    lines = [f"기존 과목 폴더: {', '.join(course_names) or '(없음)'}",
+             f"기존 주제 폴더: {', '.join(topic_names) or '(없음)'}",
+             f"아래 {len(items)}개 파일의 폴더 이름을 맞추세요."]
+    for it in items:
+        lines.append(f"[항목 index={it.index}] 파일: {it.name} | 분류: {it.category} | 과목: {it.course or '(비어 있음)'} | "
+                     f"주제: {it.topic or '(비어 있음)'} | 제목: {it.title} | 요약: {shorten(it.summary, 80)}")
+    return [{"type": "text", "text": "\n".join(lines)}]
+
+
+def consolidate(items: list[FolderItem], course_names: list[str], topic_names: list[str],
+                timeout: float | None = None) -> dict[int, tuple[str, str]]:
+    """{index: (course, topic)} — 바꿀 것만이 아니라 답이 온 항목 전부. 실패하면 예외."""
+    deadline = time.monotonic() + (timeout or settings.llm_timeout_seconds + 5)
+    text = call_with_retry(consolidate_parts(items, course_names, topic_names), CONSOLIDATE_PROMPT,
+                           CONSOLIDATE_SCHEMA, deadline)
+    parsed = _FolderChoices.model_validate_json(text)
+    known = {it.index for it in items}
+    return {f.index: (clean_course(f.course), clean_topic(f.topic)) for f in parsed.files if f.index in known}
 
 
 def run_with_limit(fn, seconds: float):
