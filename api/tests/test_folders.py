@@ -26,6 +26,8 @@ def test_list_and_search_hide_program_folders(home):
     names = [d["name"] for d in top["dirs"]]
     assert names == ["Documents", "Downloads"]                 # AppData·숨김 폴더는 안 보임
     assert [d["files"] for d in top["dirs"]] == [0, 2]
+    assert [d["folders"] for d in top["dirs"]] == [1, 0]           # Documents 안에 '학교' 폴더 1개
+    assert top["folders"] == 2
     assert folders.list_dirs("Documents")["dirs"][0]["rel"] == "Documents/학교"
     assert [f["rel"] for f in folders.search_dirs("학교")] == ["Documents/학교"]
     assert folders.search_dirs("local") == []                  # AppData 안은 찾지도 않음
