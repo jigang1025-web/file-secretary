@@ -35,8 +35,9 @@ class Settings:
         self.gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
         # 기본 모델이 붐비거나(503)·한도 초과(429)·응답 지연이면 차례로 시도할 예비 모델 (쉼표로 구분)
+        # 무료 등급 하루 한도: 3.8·3.6 Flash 20번, 3.5 Flash-Lite 500번 → Lite를 마지막 안전망으로 둔다
         self.gemini_fallback_models = [
-            m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash").split(",")
+            m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.6-flash,gemini-3.5-flash-lite").split(",")
             if m.strip()]
         # 테스트에서 가짜 Gemini 서버로 보낼 때만 사용 (보통은 비워 둔다)
         self.gemini_base_url = os.getenv("GEMINI_BASE_URL", "")
