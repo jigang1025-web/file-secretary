@@ -263,8 +263,11 @@ def _store_cache(session, key: str, ins: analyzer.Insight) -> None:
         session.rollback()
 
 
-def _analyze_with_cache(session, inputs, works, cfg, want_image, courses: list[str] | None = None) -> dict:
-    """저장된 Gemini 결과가 있는 파일은 그대로 쓰고, 처음 보는 파일만 Gemini에 보낸다."""
+def _analyze_with_cache(session, inputs, works, cfg, want_image, courses: list[str] | None = None,
+                        progress=None) -> dict:
+    """저장된 Gemini 결과가 있는 파일은 그대로 쓰고, 처음 보는 파일만 Gemini에 보낸다.
+    묶음 하나가 끝날 때마다 바로 저장하므로, 중간에 멈춰도 끝난 묶음은 다시 묻지 않는다.
+    progress(n): 지금까지 새로 AI 결과를 받은 파일 수를 알려 준다 (감시 데몬 진행률 표시)."""
     courses = (cfg.courses or []) if courses is None else courses
     if not (settings.use_gemini and settings.llm_cache) or not inputs:
         return analyzer.analyze(inputs, courses)
@@ -280,12 +283,17 @@ def _analyze_with_cache(session, inputs, works, cfg, want_image, courses: list[s
         else:
             misses.append(inp)
     if misses:
-        fresh = analyzer.analyze(misses, courses)
-        insights.update(fresh)
-        for inp in misses:
-            ins = fresh.get(inp.index)
-            if ins and ins.source == "gemini":  # 실패해서 규칙 기반으로 대신한 결과는 저장하지 않음
-                _store_cache(session, keys[inp.index], ins)
+        saved = [0]
+
+        def on_batch(got: dict) -> None:
+            for index, ins in got.items():
+                if ins.source == "gemini":  # 실패해서 규칙 기반으로 대신한 결과는 저장하지 않음
+                    _store_cache(session, keys[index], ins)
+                    saved[0] += 1
+            if progress:
+                progress(saved[0])
+
+        insights.update(analyzer.analyze(misses, courses, on_batch=on_batch))
     log.info("AI 분석: 저장된 결과 %d개, 새로 분석 %d개", len(inputs) - len(misses), len(misses))
     return insights
 
@@ -355,7 +363,7 @@ def _make_inputs(works: list[_Work], want_image: bool) -> list[analyzer.Analysis
     return inputs
 
 
-def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path]) -> dict[str, str]:
+def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path], progress=None) -> dict[str, str]:
     """감시 데몬용: 새 파일을 미리 Gemini로 분석해 저장만 한다 (계획은 만들지 않음).
 
     돌려주는 값: {상대 경로: "ai"(AI 결과 저장됨) | "local"(중복·민감 → AI 불필요) | "failed"(나중에 다시)}
@@ -371,7 +379,7 @@ def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path]) 
     todo = [w for w in works if not w.duplicate_of and keys[w.rel] not in have]
     _extract_all(todo, cfg, want_image)
     insights = _analyze_with_cache(session, _make_inputs(works, want_image), works, cfg, want_image,
-                                   known_courses(root, cfg))
+                                   known_courses(root, cfg), progress)
     outcome: dict[str, str] = {}
     for i, w in enumerate(works):
         if w.duplicate_of or w.sensitive:

@@ -12,8 +12,9 @@
 1. WATCH_INTERVAL_SECONDS마다 정리 폴더 맨 위의 파일 목록을 본다 (Windows 폴더 연결에서는
    변경 알림이 오지 않을 수 있어 주기적으로 확인하는 polling 방식).
 2. 크기·수정 시각이 한 번 더 확인해도 같으면(다운로드가 끝난 파일) 분석 대상으로 삼는다.
-3. planner.prefetch()로 분석해 저장한다. 실패한 파일은 WATCH_RETRY_SECONDS 뒤에 다시 시도한다.
-4. 상태를 watcher_status 표에 적어 대시보드가 "미리 분석 n/m"을 보여 준다.
+3. planner.prefetch()로 분석해 저장한다. 묶음이 끝날 때마다 바로 저장하고 진행률(n/m)을 갱신한다.
+4. 실패한 파일은 Gemini 한도가 풀리는 시각에 맞춰(모르면 WATCH_RETRY_SECONDS 뒤) 다시 시도한다.
+5. 상태를 watcher_status 표에 적어 설정 화면이 "n/m 준비됨"을 보여 준다.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from .config import settings
-from . import db, search
+from . import analyzer, db, search
 from .db import FileRecord, WatcherStatus, get_app_settings, init_db
 from .planner import list_candidates, prefetch
 
@@ -79,14 +80,23 @@ def scan_once(state: WatchState, root: Path, now: float | None = None) -> dict:
     if ready_to_run:
         _write_status("analyzing", len(current), len(state.done), len(state.failed),
                       f"새 파일 {len(ready_to_run)}개를 미리 읽는 중")
+        base_ready = len(state.done)
+
+        def progress(n: int) -> None:   # 묶음이 끝날 때마다 화면의 숫자를 올린다
+            _write_status("analyzing", len(current), base_ready + n, len(state.failed),
+                          f"새 파일을 읽는 중 ({base_ready + n}/{len(current)})")
+
         with db.SessionLocal() as session:
             cfg = get_app_settings(session)
-            outcome = prefetch(session, root, cfg, ready_to_run)
+            outcome = prefetch(session, root, cfg, ready_to_run, progress)
+        # 한도에 걸려 실패했으면 한도가 풀리는 시각에, 다른 이유면 WATCH_RETRY_SECONDS 뒤에 다시 시도
+        rest = analyzer.next_available_in() if settings.use_gemini else 0.0
+        retry_after = max(15.0, rest) if rest > 0 else settings.watch_retry_seconds
         for p in ready_to_run:
             sig = current[p.name][1]
             state.pending.pop(p.name, None)
             if outcome.get(p.name, "failed") == "failed":
-                state.failed[p.name] = (sig, now + settings.watch_retry_seconds)
+                state.failed[p.name] = (sig, now + retry_after)
                 state.done.pop(p.name, None)
             else:
                 state.done[p.name] = sig
@@ -99,7 +109,8 @@ def scan_once(state: WatchState, root: Path, now: float | None = None) -> dict:
     elif summary["ready"] >= summary["loose"]:
         msg = "새 파일을 모두 미리 읽었습니다"
     elif summary["failed"]:
-        msg = f"{summary['failed']}개는 AI 응답이 없어 잠시 뒤 다시 시도합니다"
+        wait_min = max(1, round((min(at for _sig, at in state.failed.values()) - now) / 60))
+        msg = f"{summary['failed']}개는 AI 응답을 못 받아 약 {wait_min}분 뒤 다시 읽습니다"
     else:
         msg = "새 파일을 확인하는 중입니다"
     _write_status("idle", summary["loose"], summary["ready"], summary["failed"], msg)

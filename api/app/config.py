@@ -44,15 +44,20 @@ class Settings:
         # 응답이 이 시간(초) 안에 안 오면 포기하고 예비 모델로 넘어간다 (붐비는 모델에 오래 매달리지 않도록)
         self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
         self.llm_batch_size = max(1, _int("LLM_BATCH_SIZE", 8))
-        # 호출 한도(429)·일시 오류(5xx) 때 SDK가 다시 시도하는 총 횟수 (처음 요청 포함)
+        # 일시 오류(5xx) 때 SDK가 다시 시도하는 총 횟수 (처음 요청 포함). 한도 초과(429)는 직접 처리한다
         self.llm_retry_attempts = max(1, _int("LLM_RETRY_ATTEMPTS", 2))
-        # 묶음을 동시에 몇 개까지 보낼지 (1이면 차례로). 무료 한도(분당 요청 수)를 생각해 4 정도가 적당
+        # 한도 초과(429) 때 그 모델을 쉬게 하는 시간(초): 서버가 시간을 안 알려 준 분당 한도 / 하루 한도
+        self.llm_minute_rest_seconds = float(os.getenv("LLM_MINUTE_REST_SECONDS", "30"))
+        self.llm_daily_rest_seconds = float(os.getenv("LLM_DAILY_REST_SECONDS", "3600"))
+        # 모든 모델이 한도에 걸렸을 때 이 시간(초) 안에 풀리면 기다리고, 더 길면 바로 포기한다
+        self.llm_max_wait_seconds = float(os.getenv("LLM_MAX_WAIT_SECONDS", "45"))
         # Gemini 결과를 파일 내용별로 저장해 두고 같은 파일은 다시 묻지 않는다 (무료 한도 절약·즉시 응답)
         self.llm_cache = _bool("LLM_CACHE", True)
         # 한 번 살펴볼 때 AI 분석에 쓰는 최대 시간(초). 넘으면 남은 파일은 규칙 기반으로 마무리 (시연이 멈추지 않도록)
         self.llm_total_budget_seconds = float(os.getenv("LLM_TOTAL_BUDGET_SECONDS", "60"))
         # 모델이 답하기 전에 '생각'하는 정도 (minimal·low·medium·high). 파일 분류는 low면 충분하고 훨씬 빠르다. 비우면 모델 기본값
         self.llm_thinking_level = os.getenv("LLM_THINKING_LEVEL", "low").strip().lower()
+        # 묶음을 동시에 몇 개까지 보낼지 (1이면 차례로)
         self.llm_concurrency = max(1, _int("LLM_CONCURRENCY", 4))
         # 우리 API를 보호하는 키. 비어 있으면 인증을 생략한다(개발용).
         self.api_key = os.getenv("SECRETARY_API_KEY", "")
@@ -68,7 +73,8 @@ class Settings:
         self.old_installer_days = max(1, _int("OLD_INSTALLER_DAYS", 30))
         # 폴더 감시 데몬(app/watcher.py): 확인 주기, 실패한 파일을 다시 시도하기까지의 시간(초)
         self.watch_interval_seconds = max(3, _int("WATCH_INTERVAL_SECONDS", 15))
-        self.watch_retry_seconds = max(30, _int("WATCH_RETRY_SECONDS", 600))
+        # (한도 초과로 실패하면 이 값 대신 한도가 풀리는 시각에 맞춰 다시 시도한다)
+        self.watch_retry_seconds = max(30, _int("WATCH_RETRY_SECONDS", 180))
         # 감시 데몬이 파일을 모두 읽은 뒤, 자주 쓰는 검색 질문의 AI 답을 미리 받아 둔다 ('|'로 구분, 비우면 끔)
         self.warm_queries = [q.strip() for q in os.getenv(
             "SEARCH_WARMUP_QUERIES", "기말 프로젝트 공지|카페 와이파이 비밀번호|이번 달 영수증|자료구조 시험 범위").split("|") if q.strip()]
