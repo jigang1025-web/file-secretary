@@ -131,3 +131,28 @@ def test_init_db_adds_missing_column(tmp_path, monkeypatch):
     assert "keep_good_names" in {c["name"] for c in inspect(engine).get_columns("app_settings")}
     with engine.connect() as conn:
         assert conn.execute(text("SELECT keep_good_names FROM app_settings WHERE id = 1")).scalar() in (1, True)
+
+
+def test_init_db_upgrades_old_file_records(tmp_path, monkeypatch):
+    """예전 DB: 경로 하나만으로 유일했던 색인 → '정리 폴더 + 경로'로 유일하게 바꾸고, 예전 기록엔 기본 폴더를 적는다."""
+    from sqlalchemy import create_engine, inspect, text
+
+    from app import db
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old2.db'}")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE file_records (id INTEGER PRIMARY KEY, path_rel VARCHAR(1024), original_name VARCHAR(255), "
+                          "title VARCHAR(200), category VARCHAR(32), course VARCHAR(100), date VARCHAR(10), summary TEXT, "
+                          "keywords JSON, excerpt TEXT, sensitive BOOLEAN, sha256 VARCHAR(80), size BIGINT, ext VARCHAR(16), "
+                          "updated_at DATETIME)"))
+        conn.execute(text("CREATE UNIQUE INDEX ix_file_records_path_rel ON file_records (path_rel)"))
+        conn.execute(text("INSERT INTO file_records (id, path_rel, title) VALUES (1, '수업/a.pdf', '예전 기록')"))
+    monkeypatch.setattr(db, "engine", engine)
+    db.init_db()
+    idx = {i["name"]: i for i in inspect(engine).get_indexes("file_records")}
+    assert not idx["ix_file_records_path_rel"]["unique"] and idx["ux_file_records_root_path"]["unique"]
+    with engine.begin() as conn:
+        root = conn.execute(text("SELECT root FROM file_records WHERE id = 1")).scalar()
+        assert root == str(db.settings.target_dir.resolve())
+        # 다른 폴더라면 같은 경로도 저장할 수 있다
+        conn.execute(text("INSERT INTO file_records (id, root, path_rel, title) VALUES (2, '/other', '수업/a.pdf', '다른 폴더')"))

@@ -25,11 +25,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sqlalchemy import select
 
 from .config import settings
 from . import analyzer, db, search
-from .db import FileRecord, WatcherStatus, get_app_settings, init_db
+from .db import WatcherStatus, get_app_settings, init_db
+from .folders import current_root
 from .planner import list_candidates, prefetch, warm_plan
 
 log = logging.getLogger("app.watcher")
@@ -42,6 +42,7 @@ class WatchState:
     done: dict[str, tuple[int, float]] = field(default_factory=dict)      # 분석 끝 (ai | local)
     failed: dict[str, tuple[tuple[int, float], float]] = field(default_factory=dict)  # 서명, 다시 시도할 시각
     warm_retry: dict[str, float] = field(default_factory=dict)   # 미리 검색해 둘 질문 → 다시 시도할 시각
+    root: Path | None = None           # 지켜보는 정리 폴더 (설정에서 바뀌면 처음부터 다시)
     folders_for: tuple | None = None   # 폴더 이름 맞추기를 미리 해 둔 파일 목록 (바뀌면 다시)
 
 
@@ -127,7 +128,7 @@ def warm_once(state: WatchState, summary: dict, now: float | None = None) -> int
     now = time.time() if now is None else now
     saved = 0
     with db.SessionLocal() as session:
-        records = session.scalars(select(FileRecord)).all()
+        records = search.current_records(session)
         if not any(not r.sensitive for r in records):   # 아직 '살펴보기'로 색인된 파일이 없음
             return 0
         for q in settings.warm_queries:
@@ -146,7 +147,7 @@ def warm_once(state: WatchState, summary: dict, now: float | None = None) -> int
     return saved
 
 
-def warm_folders(state: WatchState) -> bool:
+def warm_folders(state: WatchState, root: Path | None = None) -> bool:
     """파일을 모두 읽었으면 폴더 이름 맞추기(Gemini 1번)도 미리 해 둔다. 파일 목록이 그대로면 다시 하지 않는다."""
     if not (settings.use_gemini and settings.llm_consolidate):
         return False
@@ -154,7 +155,7 @@ def warm_folders(state: WatchState) -> bool:
     if not snapshot or snapshot == state.folders_for:
         return False
     with db.SessionLocal() as session:
-        warm_plan(session, settings.target_dir, get_app_settings(session))
+        warm_plan(session, root or current_root(session), get_app_settings(session))
     state.folders_for = snapshot
     log.info("폴더 이름 맞추기 미리 준비 완료 (%d개)", len(snapshot))
     return True
@@ -175,7 +176,6 @@ def _write_status(state: str, loose: int, ready: int, failed: int, message: str)
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     init_db()
-    root = settings.target_dir.resolve()
     if not settings.use_gemini:
         log.info("Gemini를 쓰지 않는 설정(규칙 기반)이라 미리 분석할 일이 없습니다. 대기만 합니다.")
         _write_status("off", 0, 0, 0, "규칙 기반 모드라 미리 분석을 쓰지 않습니다")
@@ -187,18 +187,27 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _stop)  # docker compose stop → 깔끔하게 종료
     signal.signal(signal.SIGINT, _stop)
-    log.info("폴더 감시 시작: %s (%d초마다)", root, settings.watch_interval_seconds)
+    log.info("폴더 감시 시작 (%d초마다)", settings.watch_interval_seconds)
     state = WatchState()
     while not stopping:
         HEARTBEAT.touch()  # 컨테이너 healthcheck가 이 파일이 최근에 바뀌었는지 본다
+        try:
+            with db.SessionLocal() as session:
+                root = current_root(session)   # 설정 화면에서 정리 폴더를 바꾸면 다음 주기부터 그 폴더를 본다
+        except Exception:  # noqa: BLE001
+            root = settings.target_dir.resolve()
+        if root != state.root:
+            log.info("정리 폴더: %s", root)
+            state = WatchState(root=root)
         if settings.use_gemini and root.is_dir():
             try:
                 summary = scan_once(state, root)
                 if summary["analyzed_now"]:
                     log.info("미리 분석: %(analyzed_now)d개 (준비 %(ready)d/%(loose)d)", summary)
-                if summary["loose"] and summary["ready"] >= summary["loose"]:
-                    warm_folders(state)         # 파일을 다 읽었으면 폴더 이름 맞추기와
-                    warm_once(state, summary)   # 자주 쓰는 검색도 미리 준비
+                if summary["ready"] >= summary["loose"]:
+                    if summary["loose"]:
+                        warm_folders(state, root)   # 파일을 다 읽었으면 폴더 이름 맞추기와
+                    warm_once(state, summary)       # 자주 쓰는 검색도 미리 준비 (이미 정리된 폴더도)
             except Exception:  # noqa: BLE001 — 한 번 실패해도 데몬은 계속 돈다
                 log.exception("감시 중 오류 (다음 주기에 다시 시도)")
         for _ in range(settings.watch_interval_seconds):

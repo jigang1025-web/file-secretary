@@ -12,13 +12,14 @@
 | file_records  | 검색용 색인: 지금 위치, 제목, 요약, 키워드            |
 | analysis_cache| Gemini 분석 결과 저장 (같은 내용 파일은 다시 묻지 않음) |
 | watcher_status| 폴더 감시 데몬의 현재 상태 (대시보드 표시용, 1행)      |
+| ai_status     | 마지막으로 실제 답한 Gemini 모델 (예비 모델로 바뀌면 화면 표시도 바뀜, 1행) |
 """
 from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import datetime, timezone
 
-from sqlalchemy import (JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text,
+from sqlalchemy import (JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text,
                         create_engine)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
@@ -44,6 +45,8 @@ class AppSettings(Base):
     analyze_images: Mapped[bool] = mapped_column(Boolean, default=True)
     extra_sensitive_keywords: Mapped[list] = mapped_column(JSON, default=list)
     keep_good_names: Mapped[bool] = mapped_column(Boolean, default=True)  # 이미 알아보기 쉬운 이름은 그대로
+    # 정리 폴더: 연결한 내 사용자 폴더(BROWSE_ROOT) 안의 상대 경로. 비어 있으면 기본 폴더(TARGET_DIR)
+    target_rel: Mapped[str] = mapped_column(String(1024), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -55,6 +58,7 @@ class Plan(Base):
     status: Mapped[str] = mapped_column(String(16), default="draft")  # draft | applied | undone | cancelled
     llm_source: Mapped[str] = mapped_column(String(16), default="mock")
     total: Mapped[int] = mapped_column(Integer, default=0)
+    root: Mapped[str] = mapped_column(String(1024), default="")   # 이 계획을 만든 정리 폴더
     items: Mapped[list[PlanItem]] = relationship(back_populates="plan", cascade="all, delete-orphan",
                                                  order_by="PlanItem.id")
 
@@ -98,6 +102,7 @@ class Batch(Base):
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     moved: Mapped[int] = mapped_column(Integer, default=0)
     skipped: Mapped[int] = mapped_column(Integer, default=0)
+    root: Mapped[str] = mapped_column(String(1024), default="")   # 옮긴 정리 폴더 (되돌리기는 이 폴더에서)
     moves: Mapped[list[Move]] = relationship(back_populates="batch", cascade="all, delete-orphan",
                                              order_by="Move.id")
 
@@ -118,9 +123,11 @@ class Move(Base):
 
 class FileRecord(Base):
     __tablename__ = "file_records"
+    __table_args__ = (Index("ux_file_records_root_path", "root", "path_rel", unique=True),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    path_rel: Mapped[str] = mapped_column(String(1024), unique=True, index=True)
+    root: Mapped[str] = mapped_column(String(1024), default="")   # 정리 폴더 (폴더를 바꿔도 색인이 섞이지 않게)
+    path_rel: Mapped[str] = mapped_column(String(1024), index=True)
     original_name: Mapped[str] = mapped_column(String(255), default="")
     title: Mapped[str] = mapped_column(String(200), default="")
     category: Mapped[str] = mapped_column(String(32), default="기타")
@@ -170,6 +177,15 @@ class WatcherStatus(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class AiStatus(Base):
+    """마지막으로 실제 답한 Gemini 모델. API 서버와 감시 데몬이 따로 돌아서 DB에 적어 공유한다."""
+    __tablename__ = "ai_status"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model: Mapped[str] = mapped_column(String(100), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # 연결
 # ---------------------------------------------------------------------------
@@ -187,20 +203,52 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 def init_db() -> None:
     Base.metadata.create_all(engine)
     _add_missing_columns()
+    from . import analyzer
+    analyzer.model_listener = record_ai_model   # Gemini가 답할 때마다 어느 모델이 답했는지 적는다
+
+
+def record_ai_model(model: str) -> None:
+    try:
+        with SessionLocal() as session:
+            row = session.get(AiStatus, 1) or AiStatus(id=1)
+            if row.model != model or row.updated_at is None:
+                row.model = model
+                row.updated_at = utcnow()
+                session.merge(row)
+                session.commit()
+    except Exception:  # noqa: BLE001 — 상태 기록 실패가 분석을 멈추게 하지 않도록
+        pass
 
 
 def _add_missing_columns() -> None:
     """예전 버전으로 만든 DB(PostgreSQL 볼륨)에 새 열을 추가한다. create_all은 이미 있는 표를 바꾸지 않기 때문."""
     from sqlalchemy import inspect, text
 
-    added = {"app_settings": {"keep_good_names": "BOOLEAN DEFAULT TRUE"}}
+    added = {
+        "app_settings": {"keep_good_names": "BOOLEAN DEFAULT TRUE", "target_rel": "VARCHAR(1024) DEFAULT ''"},
+        "plans": {"root": "VARCHAR(1024) DEFAULT ''"},
+        "batches": {"root": "VARCHAR(1024) DEFAULT ''"},
+        "file_records": {"root": "VARCHAR(1024) DEFAULT ''"},
+    }
     insp = inspect(engine)
+    legacy_root = str(settings.target_dir.resolve())
     with engine.begin() as conn:
         for table, cols in added.items():
             have = {c["name"] for c in insp.get_columns(table)}
             for name, ddl in cols.items():
                 if name not in have:
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+                    if name == "root":   # 예전 기록은 기본 정리 폴더에서 만든 것
+                        conn.execute(text(f"UPDATE {table} SET root = :r WHERE root IS NULL OR root = ''"),
+                                     {"r": legacy_root})
+        # 예전에는 경로 하나만으로 유일했지만, 이제 '정리 폴더 + 경로'로 유일하다
+        idx = {i["name"]: i for i in insp.get_indexes("file_records")}
+        old = idx.get("ix_file_records_path_rel")
+        if old and old.get("unique"):
+            conn.execute(text("DROP INDEX ix_file_records_path_rel"))
+            conn.execute(text("CREATE INDEX ix_file_records_path_rel ON file_records (path_rel)"))
+        if "ux_file_records_root_path" not in idx:
+            conn.execute(text("CREATE UNIQUE INDEX ux_file_records_root_path ON file_records (root, path_rel)"))
 
 
 def get_session() -> Iterator[Session]:

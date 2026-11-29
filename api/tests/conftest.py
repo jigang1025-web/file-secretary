@@ -39,6 +39,9 @@ def app_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "gemini_api_key", "")
     monkeypatch.setattr(settings, "gemini_base_url", "")
     monkeypatch.setattr(settings, "api_key", API_KEY)
+    monkeypatch.setattr(settings, "browse_root", "")       # 폴더 고르기는 해당 테스트에서만
+    monkeypatch.setattr(settings, "host_home_label", "")
+    monkeypatch.setattr(settings, "host_target_label", "")
 
     url = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{tmp_path / 'test.db'}"
     engine = db.make_engine(url)

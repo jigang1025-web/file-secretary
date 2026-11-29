@@ -67,6 +67,11 @@ class Settings:
         self.database_url = os.getenv("DATABASE_URL", "sqlite:///./secretary.db")
         # 정리할 폴더. 도커에서는 호스트 폴더가 /data/target 으로 연결(bind mount)된다.
         self.target_dir = Path(os.getenv("TARGET_DIR", "./target")).expanduser()
+        # 내 사용자 폴더(예: C:/Users/내아이디)를 연결한 위치. 설정 화면에서 이 안의 폴더를 골라 정리 폴더로 바꾼다 (비우면 끔)
+        self.browse_root = os.getenv("BROWSE_ROOT", "").strip()
+        # 화면에 보여 줄 내 컴퓨터 쪽 경로 (컨테이너 안 경로 대신)
+        self.host_home_label = os.getenv("HOST_HOME_LABEL", "").strip().rstrip("/\\")
+        self.host_target_label = os.getenv("HOST_TARGET_LABEL", "").strip()
         # 연습용 샘플 파일 위치 (연습 폴더 초기화 기능에서 사용)
         self.samples_dir = Path(os.getenv("SAMPLES_DIR", "../demo/samples")).expanduser()
         self.max_files_per_scan = max(1, _int("MAX_FILES_PER_SCAN", 200))
@@ -80,7 +85,7 @@ class Settings:
         self.watch_retry_seconds = max(30, _int("WATCH_RETRY_SECONDS", 180))
         # 감시 데몬이 파일을 모두 읽은 뒤, 자주 쓰는 검색 질문의 AI 답을 미리 받아 둔다 ('|'로 구분, 비우면 끔)
         self.warm_queries = [q.strip() for q in os.getenv(
-            "SEARCH_WARMUP_QUERIES", "기말 프로젝트 공지|카페 와이파이 비밀번호|이번 달 영수증|자료구조 시험 범위").split("|") if q.strip()]
+            "SEARCH_WARMUP_QUERIES", "과제·시험 공지|영수증·결제 내역|발표 자료|최근에 받은 사진").split("|") if q.strip()]
         self.warm_timeout_seconds = float(os.getenv("SEARCH_WARMUP_TIMEOUT_SECONDS", "90"))
         self.extract_workers = max(1, _int("EXTRACT_WORKERS", 4))
 

@@ -30,11 +30,12 @@ def _move(src: Path, dst: Path) -> None:
         shutil.move(str(src), str(dst))  # 다른 드라이브로 옮길 때
 
 
-def _update_record_path(session: Session, old_rel: str, new_rel: str) -> None:
-    rec = session.scalars(select(FileRecord).where(FileRecord.path_rel == old_rel)).first()
+def _update_record_path(session: Session, root_key: str, old_rel: str, new_rel: str) -> None:
+    here = (FileRecord.root == root_key)
+    rec = session.scalars(select(FileRecord).where(here, FileRecord.path_rel == old_rel)).first()
     if rec is None:
         return
-    clash = session.scalars(select(FileRecord).where(FileRecord.path_rel == new_rel)).first()
+    clash = session.scalars(select(FileRecord).where(here, FileRecord.path_rel == new_rel)).first()
     if clash is not None and clash.id != rec.id:
         session.delete(clash)
         session.flush()
@@ -45,7 +46,7 @@ def apply_plan(session: Session, plan: Plan, root: Path) -> Batch:
     if plan.status != "draft":
         raise ValueError(f"이미 처리된 계획입니다 (상태: {plan.status}).")
     root = root.resolve()
-    batch = Batch(plan_id=plan.id, moved=0, skipped=0)
+    batch = Batch(plan_id=plan.id, moved=0, skipped=0, root=str(root))
     session.add(batch)
     taken: set[str] = set()
     for item in plan.items:
@@ -79,7 +80,7 @@ def apply_plan(session: Session, plan: Plan, root: Path) -> Batch:
         move.dst_rel = rel(root, dst)
         move.status = "moved"
         batch.moved += 1
-        _update_record_path(session, item.src_rel, move.dst_rel)
+        _update_record_path(session, str(root), item.src_rel, move.dst_rel)
     plan.status = "applied"
     session.commit()
     session.refresh(batch)
@@ -118,7 +119,7 @@ def undo_batch(session: Session, batch: Batch, root: Path) -> Batch:
             move.status, move.error = "undo_failed", f"되돌리지 못함: {type(exc).__name__}"
             continue
         move.status = "undone"
-        _update_record_path(session, move.dst_rel, move.src_rel)
+        _update_record_path(session, str(root), move.dst_rel, move.src_rel)
         _remove_empty_dirs(dst.parent, root)
     batch.undone_at = datetime.now(timezone.utc)
     plan = session.get(Plan, batch.plan_id)

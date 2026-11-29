@@ -354,7 +354,7 @@ def _collect(session: Session, root: Path, paths: list[Path]) -> list[_Work]:
     for w in works:
         if w.duplicate_of:
             continue
-        twin = session.scalars(select(FileRecord).where(FileRecord.sha256 == w.sha)).first()
+        twin = session.scalars(select(FileRecord).where(FileRecord.root == str(root), FileRecord.sha256 == w.sha)).first()
         if twin and twin.path_rel not in current and safe_join(root, twin.path_rel).exists():
             w.duplicate_of = twin.path_rel
             w.flags.append(f"이미 정리된 '{twin.path_rel}'와 같은 파일")
@@ -506,7 +506,7 @@ def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None
     works, insights = _prepare(session, root, cfg, limit)
 
     # ⑤ 새 이름·폴더 (민감 파일은 다른 파일의 폴더가 정해진 뒤에 자리를 찾는다)
-    plan = Plan(status="draft", total=len(works))
+    plan = Plan(status="draft", total=len(works), root=str(root))
     taken: set[str] = set()
     sources: set[str] = set()
     decided: dict[int, tuple[analyzer.Insight, str]] = {}
@@ -559,7 +559,7 @@ def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None
             summary=ins.summary, keywords=ins.keywords, new_name=new_name, dest_dir=dest,
             include=True, sensitive=w.sensitive, sensitive_reason=w.sensitive_reason,
             flags=w.flags, source=ins.source, error="; ".join(errors) or None, preview=preview))
-        _upsert_record(session, w, ins, preview)
+        _upsert_record(session, str(root), w.rel, w, ins, preview)
 
     plan.llm_source = "gemini" if "gemini" in sources else ("fallback" if "fallback" in sources else "mock")
     session.add(plan)
@@ -568,14 +568,66 @@ def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None
     return plan
 
 
-def _upsert_record(session: Session, w: _Work, ins: analyzer.Insight, excerpt: str) -> None:
-    """정리 전에도 검색할 수 있도록 지금 위치로 색인해 둔다."""
-    rec = session.scalars(select(FileRecord).where(FileRecord.path_rel == w.rel)).first()
+def _upsert_record(session: Session, root_key: str, rel_path: str, w: _Work, ins: analyzer.Insight, excerpt: str) -> None:
+    """정리 전에도 검색할 수 있도록 지금 위치로 색인해 둔다 (정리 폴더별로 따로)."""
+    rec = session.scalars(select(FileRecord).where(FileRecord.root == root_key, FileRecord.path_rel == rel_path)).first()
     if rec is None:
-        rec = FileRecord(path_rel=w.rel)
+        rec = FileRecord(root=root_key, path_rel=rel_path)
         session.add(rec)
     rec.original_name = w.path.name
     rec.title, rec.category, rec.course, rec.date = ins.title, ins.category, ins.course, ins.date
     rec.summary, rec.keywords = ins.summary, ins.keywords
     rec.excerpt = excerpt
     rec.sensitive, rec.sha256, rec.size, rec.ext = w.sensitive, w.sha, w.size, w.ext
+
+
+REINDEX_DEPTH = 4
+
+
+def reindex_existing(session: Session, root: Path, cfg: AppSettings, limit: int = 400) -> int:
+    """정리 폴더를 바꿨을 때, 하위 폴더에 이미 정리돼 있는 파일을 검색 색인에 넣는다 (Gemini 호출 없음).
+    저장된 AI 분석이 있으면 그 결과를, 없으면 파일 이름과 폴더 이름으로 색인한다. 새로 색인한 파일 수를 돌려준다."""
+    import os
+
+    root = root.resolve()
+    key = str(root)
+    have = set(session.scalars(select(FileRecord.path_rel).where(FileRecord.root == key)))
+    want_image = settings.use_gemini and cfg.analyze_images
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        depth = len(here.relative_to(root).parts)
+        dirnames[:] = sorted(n for n in dirnames if not n.startswith(".") and depth < REINDEX_DEPTH)
+        if here == root:
+            continue  # 맨 위의 흩어진 파일은 '폴더 살펴보기'가 색인한다
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            p = here / fn
+            r = rel(root, p)
+            if r in have:
+                continue
+            if count >= limit:
+                session.commit()
+                return count
+            try:
+                st = p.stat()
+                w = _Work(path=p, rel=r, size=st.st_size, mtime=st.st_mtime, sha=file_hash(p),
+                          ext=p.suffix.lower(), kind=kind_of(p.suffix))
+            except OSError:
+                continue
+            folders = list(Path(r).parts[:-1])
+            row = session.get(AnalysisCache, _cache_key(w.sha, cfg, want_image))
+            if row:
+                ins = analyzer.Insight(**row.insight)
+            else:
+                in_class = folders[0] == "수업"
+                ins = analyzer.Insight(category="수업" if in_class else "기타",
+                                       course=folders[1] if in_class and len(folders) > 1 else "",
+                                       title=p.stem, source="rule")
+            ins.keywords = list(dict.fromkeys([*ins.keywords, *[f for f in folders if f != "수업"]]))[:8]
+            w.sensitive = PERSONAL_DIR in folders or ins.category == "개인서류"
+            _upsert_record(session, key, r, w, ins, "")
+            count += 1
+    session.commit()
+    return count

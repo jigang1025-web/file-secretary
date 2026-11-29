@@ -147,9 +147,16 @@ def cache_key(query: str, records: list[FileRecord]) -> str:
     return h.hexdigest()
 
 
+def current_records(session: Session) -> list[FileRecord]:
+    """지금 정리 폴더의 색인만 (다른 폴더에서 만든 색인은 검색하지 않는다)."""
+    from .folders import root_key
+
+    return session.scalars(select(FileRecord).where(FileRecord.root == root_key(session)).order_by(FileRecord.id)).all()
+
+
 def is_cached(session: Session, query: str, records: list[FileRecord] | None = None) -> bool:
     if records is None:
-        records = session.scalars(select(FileRecord)).all()
+        records = current_records(session)
     return session.get(SearchCache, cache_key(query, records)) is not None
 
 
@@ -168,7 +175,7 @@ def search(session: Session, query: str, limit: int = 8, timeout: float = 30) ->
     """(한 줄 답, 결과 목록, source) — source: gemini | mock | fallback
     Gemini가 한 번 성공한 질문은 저장해 두었다가 같은 질문에는 호출 없이 바로 답한다 (source는 그대로 gemini).
     timeout: Gemini를 기다리는 최대 시간(초). 화면에서는 30초, 미리 준비할 때는 더 길게."""
-    records = session.scalars(select(FileRecord)).all()
+    records = current_records(session)
     toks = tokens(query) or [query.strip().lower()]
     scored = sorted(((keyword_score(toks, r), r) for r in records), key=lambda x: -x[0])
     local = [(s, r) for s, r in scored if s > 0]
