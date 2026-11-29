@@ -213,3 +213,85 @@ def test_ai_names_new_course_and_reuses_existing_folder(session, app_env, fake_g
     assert dest["연표.txt"] == "수업/한국근현대사"        # '한국 근현대사' → 이미 있는 폴더 이름으로 맞춤
     assert dest["확률과제.txt"] == "수업/확률론"          # 처음 보는 과목은 AI가 지은 이름으로 새 폴더
     assert "기존 과목 폴더: 한국근현대사" in names["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# 한도 초과(429) 처리 — 멈추지 않고 예비 모델로 넘어가기
+# ---------------------------------------------------------------------------
+def quota_body(quota_id: str = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier", delay: str = "37s") -> dict:
+    """Gemini가 실제로 돌려주는 한도 초과 응답과 같은 모양."""
+    return {"error": {"code": 429, "message": "You exceeded your current quota.", "status": "RESOURCE_EXHAUSTED",
+                      "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                   "violations": [{"quotaId": quota_id}]},
+                                  {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}}
+
+
+class _Err(Exception):
+    def __init__(self, status, body):
+        super().__init__(f"Error code: {status} - {body}")
+        self.status_code, self.body = status, body
+
+
+def test_quota_info_reads_wait_time_and_daily_limit():
+    minute = analyzer.quota_info(_Err(429, quota_body(delay="37s")))
+    assert minute and not minute.daily and minute.seconds == 37
+    daily = analyzer.quota_info(_Err(429, quota_body("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "20s")))
+    assert daily and daily.daily and daily.seconds >= settings.llm_daily_rest_seconds  # 하루 한도는 길게 쉼
+    assert analyzer.quota_info(_Err(503, {"error": {"status": "UNAVAILABLE"}})) is None
+
+
+def test_quota_switches_to_backup_without_waiting(session, app_env, fake_gemini):
+    """기본 모델이 429면 서버가 'N초 뒤'라고 해도 기다리지 않고 바로 예비 모델로 보낸다.
+    (예전에는 SDK가 Retry-After 만큼 잠들어 5분 동안 멈췄다)"""
+    import time as _time
+
+    (app_env / "memo.txt").write_text("오픈소스 과제 메모", encoding="utf-8")
+    settings.llm_retry_attempts = 2
+    settings.gemini_fallback_models = ["backup-flash"]
+    fake_gemini.fail_models = {settings.gemini_model: 429}
+    fake_gemini.error_body = quota_body()
+    fake_gemini.error_headers = {"retry-after": "20"}
+    started = _time.monotonic()
+    plan = planner.build_plan(session, app_env, get_app_settings(session))
+    assert _time.monotonic() - started < 8
+    assert plan.items[0].source == "gemini"
+    models = [r["body"]["model"] for r in fake_gemini.requests]
+    assert models == [settings.gemini_model, "backup-flash"]  # 429는 SDK가 다시 보내지 않음
+
+    # 쉬는 중인 기본 모델은 다음 살펴보기에서도 건너뛴다
+    (app_env / "memo2.txt").write_text("자료구조 메모", encoding="utf-8")
+    planner.build_plan(session, app_env, get_app_settings(session))
+    assert [r["body"]["model"] for r in fake_gemini.requests].count(settings.gemini_model) == 1
+
+
+def test_all_models_on_quota_give_up_quickly(session, app_env, fake_gemini):
+    """모든 모델이 한도면 오래 매달리지 않고 규칙 기반으로 끝내고, 언제 다시 될지 기억한다."""
+    import time as _time
+
+    (app_env / "memo.txt").write_text("메모", encoding="utf-8")
+    settings.llm_retry_attempts = 2
+    settings.gemini_fallback_models = ["backup-flash"]
+    fake_gemini.fail_with = 429
+    fake_gemini.error_body = quota_body(delay="120s")
+    fake_gemini.error_headers = {"retry-after": "120"}
+    started = _time.monotonic()
+    plan = planner.build_plan(session, app_env, get_app_settings(session))
+    assert _time.monotonic() - started < 8
+    assert plan.items[0].source == "fallback"
+    assert len(fake_gemini.requests) == 2  # 모델마다 한 번씩만
+    assert 100 < analyzer.next_available_in() <= 120
+
+
+def test_each_batch_saved_as_it_finishes(session, app_env, fake_gemini):
+    """묶음이 끝날 때마다 바로 저장하고 진행률을 알려 준다."""
+    settings.llm_cache = True
+    settings.llm_batch_size = 2
+    paths = []
+    for n in range(5):
+        p = app_env / f"memo{n}.txt"
+        p.write_text(f"메모 {n} 내용", encoding="utf-8")
+        paths.append(p)
+    seen: list[int] = []
+    out = planner.prefetch(session, app_env, get_app_settings(session), paths, progress=seen.append)
+    assert seen == [2, 4, 5]          # 묶음 3개 → 2개, 4개, 5개
+    assert set(out.values()) == {"ai"}

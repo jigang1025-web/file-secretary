@@ -119,3 +119,24 @@ def test_warm_once_retries_failures_later(session, app_env, fake_gemini, monkeyp
     assert warm_once(state, summary, now=time.time() + 10) == 0     # 다시 시도할 시각 전 → 보내지 않음
     assert len(fake_gemini.requests) == calls
     assert warm_once(state, summary, now=time.time() + 120) == 1    # 시각이 지나면 다시 시도해 저장
+
+
+def test_watcher_retries_when_quota_frees_up(session, app_env, fake_gemini):
+    """한도 초과로 실패하면 10분 고정이 아니라 한도가 풀리는 시각에 맞춰 다시 읽는다."""
+    from tests.test_analyzer import quota_body
+
+    _gemini_on()
+    settings.watch_retry_seconds = 600
+    (app_env / "memo.txt").write_text("기계학습 과제", encoding="utf-8")
+    fake_gemini.fail_with = 429
+    fake_gemini.error_body = quota_body(delay="40s")
+    state = WatchState()
+    t0 = time.time()
+    scan_once(state, app_env, now=t0)
+    summary = scan_once(state, app_env, now=t0)
+    assert summary["failed"] == 1
+    _sig, retry_at = state.failed["memo.txt"]
+    assert t0 + 30 < retry_at < t0 + 60       # 600초가 아니라 약 40초 뒤
+    row = session.get(WatcherStatus, 1)
+    session.refresh(row)
+    assert "1분 뒤 다시" in row.message

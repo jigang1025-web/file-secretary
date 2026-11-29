@@ -81,6 +81,8 @@ class FakeGemini:
         self.requests: list[dict] = []
         self.fail_with: int | None = None
         self.fail_models: dict[str, int] = {}  # 모델별로 실패시키기 (예비 모델 테스트)
+        self.error_body: dict | None = None     # 실패 응답 본문을 바꿀 때 (한도 초과 테스트)
+        self.error_headers: dict[str, str] = {}
         self.file_responder = self.default_files
         self.search_responder = self.default_search
 
@@ -117,8 +119,10 @@ def fake_gemini(app_env, monkeypatch):
             fake.requests.append({"path": self.path, "key": self.headers.get("x-goog-api-key"), "body": body})
             code = fake.fail_models.get(body.get("model")) or fake.fail_with
             if code:
-                data = json.dumps({"error": {"code": code, "message": "boom", "status": "INTERNAL"}})
+                data = json.dumps(fake.error_body or {"error": {"code": code, "message": "boom", "status": "INTERNAL"}})
                 self.send_response(code)
+                for k, v in fake.error_headers.items():
+                    self.send_header(k, v)
             else:
                 out = json.dumps(fake.respond(body), ensure_ascii=False)
                 data = json.dumps({"id": "fake", "steps": [
@@ -147,5 +151,7 @@ def fake_gemini(app_env, monkeypatch):
     monkeypatch.setattr(settings, "gemini_fallback_models", [])  # 예비 모델은 해당 테스트에서만
     from app import analyzer
     monkeypatch.setattr(analyzer, "_active_model", None)
+    analyzer.reset_gate()
     yield fake
+    analyzer.reset_gate()
     server.shutdown()

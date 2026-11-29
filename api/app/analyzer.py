@@ -2,6 +2,7 @@
 
 Gemini 호출은 공식 문서와 같은 google-genai SDK의 interactions API를 쓴다.
 - 여러 파일을 한 번에 묶어 보낸다 (기본 8개) → 무료 등급 호출 한도를 아낀다.
+- 한도 초과(429)를 받으면 그 모델은 서버가 알려 준 시간만큼 쉬게 하고 곧바로 예비 모델로 넘어간다.
 - 이미지는 축소 JPEG, 글자가 없는 스캔 PDF는 원본을 함께 보낸다 (멀티모달 입력).
 - 응답을 JSON 스키마로 강제한다 (구조화 출력) → 파이썬에서 바로 검증.
 - 실패하면(네트워크·할당량·형식 오류) 그 묶음만 규칙 기반으로 대체하고 정리는 계속한다.
@@ -11,10 +12,13 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from datetime import date
+from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
@@ -335,9 +339,11 @@ def _call_gemini(parts: list[dict], system: str, schema: dict, model: str | None
                  timeout: float | None = None) -> str:
     from google import genai  # 규칙 기반 모드에서는 SDK를 불러올 필요가 없음
 
-    # 호출 한도(429)나 일시 오류(5xx)면 SDK가 1초→최대 6초 간격으로 다시 시도한다
+    # 일시 오류(5xx)만 SDK가 다시 시도한다. 한도 초과(429)는 SDK에 맡기면 서버가 알려 준
+    # 대기 시간(Retry-After)만큼 그대로 잠들어 버리므로(시간 제한도 무시) 직접 처리한다.
     options: dict = {"retry_options": {"attempts": settings.llm_retry_attempts,
-                                       "initial_delay": 1.0, "max_delay": 6.0}}
+                                       "initial_delay": 1.0, "max_delay": 6.0,
+                                       "http_status_codes": [500, 502, 503, 504]}}
     if settings.gemini_base_url:
         options["base_url"] = settings.gemini_base_url
     client = genai.Client(api_key=settings.gemini_api_key, http_options=options)
@@ -365,10 +371,88 @@ _TRANSIENT_MARKERS = ("503", "429", "500", "502", "504", "unavailable", "resourc
                       "404", "not_found", "no longer available")
 
 
+def _status(exc: Exception) -> int | None:
+    for attr in ("status_code", "code"):
+        value = getattr(exc, attr, None)
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def is_transient(exc: Exception) -> bool:
     """다른 모델로는 될 수 있는 오류인가 (서버 혼잡·한도 초과·응답 지연·쓸 수 없는 모델)."""
+    status = _status(exc)
+    if status in (404, 408, 409, 429) or (status is not None and status >= 500):
+        return True
     text = f"{type(exc).__name__} {exc}".lower()
     return any(m in text for m in _TRANSIENT_MARKERS)
+
+
+# ---------------------------------------------------------------------------
+# 한도 초과 관리 — 429를 받은 모델이 언제까지 쉬어야 하는지 기억한다
+# ---------------------------------------------------------------------------
+_gate_lock = threading.Lock()
+_resting_until: dict[str, float] = {}
+
+
+@dataclass
+class Quota:
+    seconds: float   # 이 모델을 쉬게 할 시간
+    daily: bool      # 하루 한도인가
+
+
+def quota_info(exc: Exception) -> Quota | None:
+    """한도 초과(429) 오류면 얼마나 쉬어야 하는지 읽어 낸다. 아니면 None."""
+    body = f"{getattr(exc, 'body', '')} {exc}"
+    if _status(exc) != 429 and not re.search(r"\b429\b|resource_exhausted", body, re.I):
+        return None
+    delay = None
+    headers = getattr(getattr(exc, "response", None), "headers", None) or getattr(exc, "headers", None)
+    try:
+        if headers and headers.get("retry-after"):
+            delay = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        delay = None
+    m = (re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", body)
+         or re.search(r"retry in (\d+(?:\.\d+)?)\s*s", body, re.I))
+    if m:
+        delay = max(delay or 0.0, float(m.group(1)))
+    daily = bool(re.search(r"PerDay|per day|daily", body, re.I))
+    if daily:  # 하루 한도는 몇십 초로 안 풀리므로 길게 쉬게 한다 (다시 확인해도 호출 수는 늘지 않음)
+        return Quota(max(delay or 0.0, settings.llm_daily_rest_seconds), True)
+    return Quota(delay if delay else settings.llm_minute_rest_seconds, False)
+
+
+def _rest(model: str, seconds: float) -> None:
+    with _gate_lock:
+        _resting_until[model] = max(_resting_until.get(model, 0.0), time.monotonic() + seconds)
+
+
+def _wait_needed(model: str, now: float) -> float:
+    """지금 이 모델로 보내려면 몇 초 기다려야 하나 (0이면 바로). _gate_lock 안에서 부른다."""
+    return max(0.0, _resting_until.get(model, 0.0) - now)
+
+
+def _reserve(model: str) -> float:
+    """이 모델로 지금 보낼 수 있으면 0을, 쉬는 중이면 남은 초를 돌려준다."""
+    with _gate_lock:
+        return _wait_needed(model, time.monotonic())
+
+
+def next_available_in() -> float:
+    """예비 모델까지 통틀어 가장 빨리 다시 보낼 수 있을 때까지 남은 초 (0이면 지금 가능)."""
+    with _gate_lock:
+        now = time.monotonic()
+        return min((_wait_needed(m, now) for m in model_chain()), default=0.0)
+
+
+def reset_gate() -> None:
+    """쉬는 시간 기록을 비운다 (테스트용)."""
+    with _gate_lock:
+        _resting_until.clear()
 
 
 def model_chain() -> list[str]:
@@ -383,37 +467,72 @@ class BudgetExceeded(TimeoutError):
     """한 번 살펴보기에 정한 AI 분석 시간을 다 썼다."""
 
 
+class QuotaExhausted(RuntimeError):
+    """모든 모델이 한도에 걸려, 정한 시간 안에는 보낼 수 없다."""
+
+    def __init__(self, message: str, retry_after: float):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: float | None = None) -> str:
-    """Gemini 호출. 같은 모델 재시도는 SDK의 retry_options가 맡고,
-    그래도 혼잡·한도·지연 오류면 예비 모델(GEMINI_FALLBACK_MODELS)로 넘어간다."""
+    """Gemini 호출.
+    - 한도 초과(429)면 그 모델을 서버가 알려 준 시간만큼 쉬게 하고 바로 예비 모델로 넘어간다.
+    - 혼잡·지연 오류면 예비 모델로 넘어가고, 키 오류 등은 바로 알린다.
+    - 모든 모델이 쉬는 중이면 잠깐(LLM_MAX_WAIT_SECONDS 이내)만 기다리고, 더 길면 포기한다."""
     global _active_model
     last: Exception | None = None
-    for model in model_chain():
-        timeout = settings.llm_timeout_seconds
+    failed: set[str] = set()   # 혼잡·지연으로 이번 호출에서 이미 실패한 모델
+    while True:
+        waits: list[float] = []
+        for model in model_chain():
+            if model in failed:
+                continue
+            wait_s = _reserve(model)
+            if wait_s > 0:
+                waits.append(wait_s)
+                continue
+            timeout = settings.llm_timeout_seconds
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left < 3:
+                    raise BudgetExceeded(f"AI 분석 시간({settings.llm_total_budget_seconds:.0f}초)을 넘겨 규칙 기반으로 마무리")
+                timeout = min(timeout, left)
+            size_kb = sum(len(p.get("text", "")) + len(p.get("data", "")) for p in parts) // 1024
+            started = time.monotonic()
+            log.info("Gemini 호출 시작: %s, 보낸 양 약 %dKB", model, size_kb)
+            try:
+                text = _call_gemini(parts, system, schema, model, timeout)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                quota = quota_info(exc)
+                if quota:
+                    _rest(model, quota.seconds)
+                    log.warning("Gemini %s %s 한도 초과 → %.0f초 쉬게 하고 다음 모델로", model,
+                                "하루" if quota.daily else "분당", quota.seconds)
+                    continue
+                log.warning("Gemini 호출 실패: %s, %.1f초, %s", model, time.monotonic() - started, str(exc)[:160])
+                if not is_transient(exc):
+                    raise  # 키 오류 등은 다른 모델로 바꿔도 안 되므로 바로 알림
+                failed.add(model)
+                continue
+            log.info("Gemini 호출 성공: %s, %.1f초", model, time.monotonic() - started)
+            if model != _active_model:
+                log.info("Gemini 모델 %s 사용", model)
+            _active_model = model
+            return text
+        if not waits:   # 쓸 수 있는 모델이 모두 실패함
+            if last is None:
+                raise QuotaExhausted("쓸 수 있는 Gemini 모델이 없습니다", 0)
+            raise last
+        wait_s = min(waits)
+        limit = settings.llm_max_wait_seconds
         if deadline is not None:
-            left = deadline - time.monotonic()
-            if left < 3:
-                raise BudgetExceeded(f"AI 분석 시간({settings.llm_total_budget_seconds:.0f}초)을 넘겨 규칙 기반으로 마무리")
-            timeout = min(timeout, left)
-        size_kb = sum(len(p.get("text", "")) + len(p.get("data", "")) for p in parts) // 1024
-        started = time.monotonic()
-        log.info("Gemini 호출 시작: %s, 보낸 양 약 %dKB", model, size_kb)
-        try:
-            text = _call_gemini(parts, system, schema, model, timeout)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Gemini 호출 실패: %s, %.1f초, %s", model, time.monotonic() - started, str(exc)[:160])
-            if not is_transient(exc):
-                raise  # 키 오류 등은 다른 모델로 바꿔도 안 되므로 바로 알림
-            log.warning("Gemini %s 사용 불가(%s) → 다음 모델 시도", model, str(exc)[:120])
-            last = exc
-            continue
-        log.info("Gemini 호출 성공: %s, %.1f초", model, time.monotonic() - started)
-        if model != _active_model:
-            log.info("Gemini 모델 %s 사용", model)
-        _active_model = model
-        return text
-    assert last is not None
-    raise last
+            limit = min(limit, deadline - time.monotonic() - 3)
+        if wait_s > limit:
+            raise QuotaExhausted(f"모든 Gemini 모델이 호출 한도에 걸림 ({wait_s:.0f}초 뒤 다시 가능)", wait_s)
+        log.info("모든 모델이 잠시 한도에 걸림 → %.0f초 기다렸다 보냄", wait_s)
+        time.sleep(wait_s)
 
 
 def clean_title(title: str) -> str:
@@ -464,8 +583,10 @@ def _gemini_batch(batch: list[AnalysisInput], courses: dict[str, list[str]],
     return results
 
 
-def analyze(items: list[AnalysisInput], course_lines: list[str]) -> dict[int, Insight]:
-    """파일 목록을 분석해 {index: Insight}를 돌려준다."""
+def analyze(items: list[AnalysisInput], course_lines: list[str],
+            on_batch: Callable[[dict[int, Insight]], None] | None = None) -> dict[int, Insight]:
+    """파일 목록을 분석해 {index: Insight}를 돌려준다.
+    on_batch: 묶음 하나가 끝날 때마다 그 결과로 부른다 (바로 저장·진행률 표시용, 호출한 스레드에서 실행)."""
     courses = parse_courses(course_lines)
     if not settings.use_gemini:
         return {inp.index: mock_insight(inp, courses) for inp in items}
@@ -476,22 +597,30 @@ def analyze(items: list[AnalysisInput], course_lines: list[str]) -> dict[int, In
         try:
             got = _gemini_batch(batch, courses, deadline)
         except Exception as exc:  # noqa: BLE001 — 실패한 묶음만 규칙 기반으로 대체
-            log.warning("Gemini 분석 실패 → 규칙 기반으로 대체: %s", exc)
+            log.warning("Gemini 분석 실패 → 규칙 기반으로 대체: %s", str(exc)[:200])
             err = f"{type(exc).__name__}: {str(exc)[:200]}"
             got = {inp.index: mock_insight(inp, courses, "fallback", err) for inp in batch}
         return {inp.index: got.get(inp.index) or mock_insight(
             inp, courses, "fallback", "Gemini 응답에 이 파일이 빠져 규칙 기반으로 분석") for inp in batch}
 
-    # 묶음들을 동시에 보낸다 → 전체 시간 ≈ 가장 느린 묶음 하나의 시간
+    # 묶음들을 동시에 보낸다 → 끝나는 대로 결과를 넘긴다 (바로 저장·진행률 표시)
     batches = _make_batches(items)
     results: dict[int, Insight] = {}
     workers = min(settings.llm_concurrency, len(batches)) or 1
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {pool.submit(run, b): b for b in batches}
-    # 어디서 멈추든(네트워크·SDK 내부 등) 정한 시간이 지나면 기다리지 않는다 (시연이 멈추지 않도록)
-    done, not_done = wait(futures, timeout=settings.llm_total_budget_seconds + 5)
-    for fut in done:
-        results.update(fut.result())
+    finished = set()
+    try:
+        # 어디서 멈추든(네트워크·SDK 내부 등) 정한 시간이 지나면 기다리지 않는다 (시연이 멈추지 않도록)
+        for fut in as_completed(futures, timeout=settings.llm_total_budget_seconds + 5):
+            finished.add(fut)
+            got = fut.result()
+            results.update(got)
+            if on_batch:
+                on_batch(got)
+    except FuturesTimeout:
+        pass
+    not_done = [f for f in futures if f not in finished]
     if not_done:
         log.warning("AI 분석이 %.0f초 안에 끝나지 않은 묶음 %d개 → 규칙 기반으로 마무리",
                     settings.llm_total_budget_seconds, len(not_done))
