@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import html
 import os
 import time
@@ -16,6 +17,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")         # 컨테이너 안에서는 http://api:8000
 PUBLIC_API_URL = os.getenv("PUBLIC_API_URL", "http://localhost:8000").rstrip("/")  # 브라우저에서 여는 주소
@@ -201,6 +203,58 @@ div[data-testid="stCode"] pre {border-radius: 12px;}
 .fs-sec {font-size: 1.05rem; font-weight: 800; margin: 6px 0 10px;}
 </style>
 """, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Streamlit에 들어 있는 영어 문구(표 메뉴·도구 막대 등)를 한국어로
+# Streamlit에는 언어 설정이 없어서, 화면에 나타날 때 글자를 바꿔 준다 (높이 0인 보이지 않는 부품)
+# ---------------------------------------------------------------------------
+KO_LABELS = {
+    "Sort ascending": "오름차순 정렬", "Sort descending": "내림차순 정렬", "Autosize": "너비 자동 맞춤",
+    "Pin column": "열 고정", "Unpin column": "열 고정 풀기", "Hide column": "열 숨기기",
+    "Show all columns": "모든 열 보기", "Format": "표시 형식", "Automatic": "자동", "Localized": "지역 형식",
+    "Download as CSV": "CSV로 내려받기", "Search": "검색", "Fullscreen": "전체 화면",
+    "Close fullscreen": "전체 화면 닫기", "Add row": "행 추가", "Delete row": "행 삭제",
+    "Delete rows": "행 삭제", "Press Enter to apply": "Enter를 누르면 적용", "Show/hide columns": "열 보이기·숨기기",
+    "Copy to clipboard": "복사", "Copied to clipboard": "복사했어요", "Clear search": "검색 지우기",
+}
+components.html("""
+<script>
+(function () {
+  const doc = window.parent.document;
+  if (window.parent.__fsKo) return;           // 이미 붙어 있으면 다시 붙이지 않는다
+  window.parent.__fsKo = true;
+  const KO = %s;
+  const fix = (root) => {
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      const t = n.nodeValue.trim();
+      if (KO[t]) n.nodeValue = n.nodeValue.replace(t, KO[t]);
+    }
+    if (root.querySelectorAll) {
+      root.querySelectorAll("[title],[aria-label]").forEach((el) => {
+        for (const a of ["title", "aria-label"]) {
+          const v = el.getAttribute(a);
+          if (v && KO[v]) el.setAttribute(a, KO[v]);
+        }
+      });
+    }
+  };
+  fix(doc.body);
+  new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((x) => {
+    if (x.nodeType === 1) fix(x);
+    else if (x.nodeType === 3 && x.parentNode) fix(x.parentNode);
+  }))).observe(doc.body, { childList: true, subtree: true });
+})();
+</script>
+""" % json.dumps(KO_LABELS, ensure_ascii=False), height=0)
+st.markdown("""<style>
+/* 위의 보이지 않는 부품이 자리를 차지하지 않게 */
+.stElementContainer:has(> iframe[height="0"]), .element-container:has(iframe[height="0"]) {display: none;}
+/* 입력창의 'Press Enter to submit form' 안내는 숨긴다 (Enter로 찾기는 그대로 됨) */
+[data-testid="InputInstructions"] {display: none;}
+</style>""", unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
