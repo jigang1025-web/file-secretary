@@ -30,7 +30,7 @@ from sqlalchemy import select
 from .config import settings
 from . import analyzer, db, search
 from .db import FileRecord, WatcherStatus, get_app_settings, init_db
-from .planner import list_candidates, prefetch
+from .planner import list_candidates, prefetch, warm_plan
 
 log = logging.getLogger("app.watcher")
 HEARTBEAT = Path(os.getenv("WATCH_HEARTBEAT", "/tmp/watcher.heartbeat"))
@@ -42,6 +42,7 @@ class WatchState:
     done: dict[str, tuple[int, float]] = field(default_factory=dict)      # 분석 끝 (ai | local)
     failed: dict[str, tuple[tuple[int, float], float]] = field(default_factory=dict)  # 서명, 다시 시도할 시각
     warm_retry: dict[str, float] = field(default_factory=dict)   # 미리 검색해 둘 질문 → 다시 시도할 시각
+    folders_for: tuple | None = None   # 폴더 이름 맞추기를 미리 해 둔 파일 목록 (바뀌면 다시)
 
 
 def scan_once(state: WatchState, root: Path, now: float | None = None) -> dict:
@@ -145,6 +146,20 @@ def warm_once(state: WatchState, summary: dict, now: float | None = None) -> int
     return saved
 
 
+def warm_folders(state: WatchState) -> bool:
+    """파일을 모두 읽었으면 폴더 이름 맞추기(Gemini 1번)도 미리 해 둔다. 파일 목록이 그대로면 다시 하지 않는다."""
+    if not (settings.use_gemini and settings.llm_consolidate):
+        return False
+    snapshot = tuple(sorted(state.done.items()))
+    if not snapshot or snapshot == state.folders_for:
+        return False
+    with db.SessionLocal() as session:
+        warm_plan(session, settings.target_dir, get_app_settings(session))
+    state.folders_for = snapshot
+    log.info("폴더 이름 맞추기 미리 준비 완료 (%d개)", len(snapshot))
+    return True
+
+
 def _write_status(state: str, loose: int, ready: int, failed: int, message: str) -> None:
     try:
         with db.SessionLocal() as session:
@@ -182,7 +197,8 @@ def main() -> None:
                 if summary["analyzed_now"]:
                     log.info("미리 분석: %(analyzed_now)d개 (준비 %(ready)d/%(loose)d)", summary)
                 if summary["loose"] and summary["ready"] >= summary["loose"]:
-                    warm_once(state, summary)   # 파일을 다 읽었으면 자주 쓰는 검색도 미리 준비
+                    warm_folders(state)         # 파일을 다 읽었으면 폴더 이름 맞추기와
+                    warm_once(state, summary)   # 자주 쓰는 검색도 미리 준비
             except Exception:  # noqa: BLE001 — 한 번 실패해도 데몬은 계속 돈다
                 log.exception("감시 중 오류 (다음 주기에 다시 시도)")
         for _ in range(settings.watch_interval_seconds):

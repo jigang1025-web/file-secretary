@@ -128,10 +128,45 @@ def known_courses(root: Path, cfg) -> list[str]:
     return list(dict.fromkeys([*course_folders(root), *(cfg.courses or [])]))
 
 
-def dest_dir_for(category: str, course: str) -> str:
+# 주제 폴더로 보지 않는 맨 위 폴더 (정해진 폴더·예전 분류 이름)
+RESERVED_TOP = {"수업", DUPLICATE_DIR, "개인서류", "기타", *analyzer.CATEGORIES}
+PERSONAL_DIR = "개인서류"
+
+
+def topic_folders(root: Path) -> list[str]:
+    """정리 폴더 맨 위에 이미 있는 주제 폴더 이름 (예: 'CCC 동아리'). 같은 주제는 이 이름을 그대로 쓴다."""
+    if not root.is_dir():
+        return []
+    return sorted(p.name for p in root.iterdir()
+                  if p.is_dir() and not p.name.startswith(".") and p.name not in RESERVED_TOP)
+
+
+def dest_dir_for(category: str, course: str, topic: str = "") -> str:
+    """수업 → 수업/과목, 설치·압축 파일 → 정해진 폴더, 그 밖 → 주제 폴더 (주제가 없으면 분류 이름)."""
     if category == "수업":
         return f"수업/{sanitize_component(course, 40) or '기타'}"
-    return category
+    if category in analyzer.FIXED_FOLDER_CATEGORIES:
+        return category
+    return sanitize_component(topic, 40) or category
+
+
+_WORD = re.compile(r"[가-힣A-Za-z]{2,}")
+_NAME_NOISE = {"dpi", "jpg", "png", "pdf", "scan", "img", "image", "copy", "final", "최종", "복사본", "다운로드"}
+
+
+def personal_dir_for(name: str, others: list[tuple[str, str]]) -> str:
+    """민감 파일은 내용을 AI에 보내지 않으므로, 내 컴퓨터에서 파일 이름의 단어만으로
+    같은 주제의 다른 파일을 찾아 그 폴더 안의 '개인서류'에 넣는다. 못 찾으면 맨 위 '개인서류'.
+    others: (다른 파일의 이름·제목·키워드를 합친 글, 그 파일이 갈 폴더)"""
+    words = [w for w in _WORD.findall(Path(name).stem) if w.lower() not in _NAME_NOISE]
+    best, best_score = "", 0
+    for hay, folder in others:
+        score = sum(len(w) for w in words if w in hay)
+        if score > best_score:
+            best, best_score = folder, score
+    if best and best_score >= 3:       # 두 글자 단어 하나('앞면' 등)로는 묶지 않는다
+        return f"{best}/{PERSONAL_DIR}"
+    return PERSONAL_DIR
 
 
 # ---------------------------------------------------------------------------
@@ -264,13 +299,13 @@ def _store_cache(session, key: str, ins: analyzer.Insight) -> None:
 
 
 def _analyze_with_cache(session, inputs, works, cfg, want_image, courses: list[str] | None = None,
-                        progress=None) -> dict:
+                        progress=None, topics: list[str] | None = None) -> dict:
     """저장된 Gemini 결과가 있는 파일은 그대로 쓰고, 처음 보는 파일만 Gemini에 보낸다.
     묶음 하나가 끝날 때마다 바로 저장하므로, 중간에 멈춰도 끝난 묶음은 다시 묻지 않는다.
     progress(n): 지금까지 새로 AI 결과를 받은 파일 수를 알려 준다 (감시 데몬 진행률 표시)."""
     courses = (cfg.courses or []) if courses is None else courses
     if not (settings.use_gemini and settings.llm_cache) or not inputs:
-        return analyzer.analyze(inputs, courses)
+        return analyzer.analyze(inputs, courses, topics=topics)
     keys = {inp.index: _cache_key(works[inp.index].sha, cfg, want_image) for inp in inputs}
     rows = {r.key: r for r in session.scalars(select(AnalysisCache).where(AnalysisCache.key.in_(keys.values())))}
     session.commit()  # AI를 기다리는 동안 DB 트랜잭션을 열어 두지 않는다
@@ -293,7 +328,7 @@ def _analyze_with_cache(session, inputs, works, cfg, want_image, courses: list[s
             if progress:
                 progress(saved[0])
 
-        insights.update(analyzer.analyze(misses, courses, on_batch=on_batch))
+        insights.update(analyzer.analyze(misses, courses, on_batch=on_batch, topics=topics))
     log.info("AI 분석: 저장된 결과 %d개, 새로 분석 %d개", len(inputs) - len(misses), len(misses))
     return insights
 
@@ -379,7 +414,7 @@ def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path], 
     todo = [w for w in works if not w.duplicate_of and keys[w.rel] not in have]
     _extract_all(todo, cfg, want_image)
     insights = _analyze_with_cache(session, _make_inputs(works, want_image), works, cfg, want_image,
-                                   known_courses(root, cfg), progress)
+                                   known_courses(root, cfg), progress, topic_folders(root))
     outcome: dict[str, str] = {}
     for i, w in enumerate(works):
         if w.duplicate_of or w.sensitive:
@@ -391,21 +426,98 @@ def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path], 
     return outcome
 
 
-def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None = None) -> Plan:
-    root = root.resolve()
+def _consolidate(session, works, insights: dict, known: list[str], topics: list[str]) -> None:
+    """마지막 정리 (Gemini 1번): 묶음마다 따로 지은 과목·주제 폴더 이름을 전체를 보고 맞춘다.
+    같은 목록이면 저장해 둔 답을 다시 쓰고, 실패하면 묶음별 결과를 그대로 둔다."""
+    if not (settings.use_gemini and settings.llm_consolidate):
+        return
+    items = []
+    for i, w in enumerate(works):
+        ins = insights.get(i)
+        if ins is None or w.duplicate_of or w.sensitive or ins.category in analyzer.FIXED_FOLDER_CATEGORIES:
+            continue
+        items.append(analyzer.FolderItem(index=i, name=w.path.name, category=ins.category, course=ins.course,
+                                         topic=ins.topic, title=ins.title, summary=ins.summary))
+    if len(items) < 2:
+        return
+    basis = json.dumps([analyzer.CACHE_VERSION, known, topics, settings.gemini_model,
+                        [dataclasses.astuple(it) for it in items]], ensure_ascii=False)
+    key = "consolidate:" + hashlib.sha256(basis.encode()).hexdigest()
+    row = session.get(AnalysisCache, key) if settings.llm_cache else None
+    session.commit()
+    if row:
+        choices = {int(k): tuple(v) for k, v in row.insight.get("files", {}).items()}
+    else:
+        try:
+            choices = analyzer.consolidate(items, known, topics)
+        except Exception as exc:  # noqa: BLE001 — 정리 호출이 실패해도 묶음별 결과로 계획은 만든다
+            log.warning("폴더 이름 맞추기 실패 → 묶음별 결과 그대로 사용: %s", str(exc)[:160])
+            return
+        if settings.llm_cache:
+            try:
+                session.merge(AnalysisCache(key=key, insight={"files": {str(k): list(v) for k, v in choices.items()}}))
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+    course_map = analyzer.parse_courses(known)
+    topic_map = analyzer.parse_courses(topics)
+    changed = 0
+    for it in items:
+        course, topic = choices.get(it.index, ("", ""))
+        ins = insights[it.index]
+        if ins.category == "수업" and course:
+            course = analyzer.normalize_course(course, course_map)
+            changed += course != ins.course
+            ins.course = course
+        elif ins.category != "수업" and topic:
+            topic = analyzer.normalize_course(topic, topic_map)
+            changed += topic != ins.topic
+            ins.topic = topic
+    log.info("폴더 이름 맞추기: %d개 중 %d개 바뀜%s", len(items), changed, " (저장된 결과)" if row else "")
+
+
+def _prepare(session: Session, root: Path, cfg: AppSettings, limit: int | None = None):
+    """정리 계획에 필요한 분석을 모두 끝낸다: 파일 정보 → 내용 읽기 → AI 분석(저장 결과 우선) → 폴더 이름 맞추기."""
     limit = min(limit or settings.max_files_per_scan, settings.max_files_per_scan)
     works = _collect(session, root, list_candidates(root, limit))
     want_image = settings.use_gemini and cfg.analyze_images
     _extract_all([w for w in works if not w.duplicate_of], cfg, want_image)
     inputs = _make_inputs(works, want_image)
     known = known_courses(root, cfg)
-    insights = _analyze_with_cache(session, inputs, works, cfg, want_image, known)
+    topics = topic_folders(root)
+    insights = _analyze_with_cache(session, inputs, works, cfg, want_image, known, topics=topics)
     course_map = analyzer.parse_courses(known)
+    topic_map = analyzer.parse_courses(topics)
+    for ins in insights.values():
+        # 저장해 둔 결과의 과목·주제도 지금 있는 폴더 이름에 맞춘다 (같은 것이 폴더 두 개로 갈라지지 않게)
+        ins.course = analyzer.normalize_course(ins.course, course_map) if ins.category == "수업" else ""
+        ins.topic = analyzer.normalize_course(ins.topic, topic_map) if ins.topic else ""
+    _consolidate(session, works, insights, known, topics)
+    return works, insights
 
-    # ⑤ 새 이름·폴더
+
+def warm_plan(session: Session, root: Path, cfg: AppSettings) -> None:
+    """감시 데몬용: 폴더 이름 맞추기까지 미리 해 두어 '폴더 살펴보기'가 Gemini를 기다리지 않게 한다."""
+    _prepare(session, root.resolve(), cfg)
+
+
+def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None = None) -> Plan:
+    root = root.resolve()
+    works, insights = _prepare(session, root, cfg, limit)
+
+    # ⑤ 새 이름·폴더 (민감 파일은 다른 파일의 폴더가 정해진 뒤에 자리를 찾는다)
     plan = Plan(status="draft", total=len(works))
     taken: set[str] = set()
     sources: set[str] = set()
+    decided: dict[int, tuple[analyzer.Insight, str]] = {}
+    for i, w in enumerate(works):
+        if w.duplicate_of or w.sensitive:
+            continue
+        ins = insights.get(i) or analyzer.Insight(category="기타", title=w.path.stem)
+        decided[i] = (ins, dest_dir_for(ins.category, ins.course, ins.topic))
+    others = [(f"{works[i].path.stem} {ins.title} {' '.join(ins.keywords)}", dest)
+              for i, (ins, dest) in decided.items()]
+
     for i, w in enumerate(works):
         ex = w.extracted
         if w.duplicate_of:
@@ -419,15 +531,15 @@ def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None
                     analyzer.AnalysisInput(index=i, name=w.path.name, ext=w.ext, kind=w.kind, size=w.size,
                                            date_hint=""),
                     sensitive_title(w.path.name, local_text, cfg.extra_sensitive_keywords))
+                dest = personal_dir_for(w.path.name, others)
             else:
-                ins = insights.get(i) or analyzer.Insight(category="기타", title=w.path.stem)
-                # 저장해 둔 결과의 과목명도 지금 있는 과목 폴더 이름에 맞춘다 (같은 과목이 폴더 두 개로 갈라지지 않게)
-                ins.course = analyzer.normalize_course(ins.course, course_map) if ins.category == "수업" else ""
+                ins, dest = decided[i]
+                if ins.topic and ins.topic not in ins.keywords:   # 주제 이름으로도 찾을 수 있게
+                    ins.keywords = [*ins.keywords, ins.topic][:7]
             text_for_date = "" if (w.sensitive or w.ext in SPREADSHEET_EXT) else (ex.text if ex else "")
             day = (ins.date or date_from_text(text_for_date) or date_from_name(w.path.name)
                    or (ex.exif_date if ex else "") or mtime_date(w.mtime))
             ins.date = day
-            dest = dest_dir_for(ins.category, ins.course)
             if keep_original_name(w.kind, ins.source):
                 new_name = w.path.name
             elif cfg.keep_good_names is not False and ins.name_ok and not w.sensitive:

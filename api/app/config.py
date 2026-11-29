@@ -54,6 +54,8 @@ class Settings:
         self.llm_max_wait_seconds = float(os.getenv("LLM_MAX_WAIT_SECONDS", "45"))
         # Gemini 결과를 파일 내용별로 저장해 두고 같은 파일은 다시 묻지 않는다 (무료 한도 절약·즉시 응답)
         self.llm_cache = _bool("LLM_CACHE", True)
+        # 분석이 끝난 뒤 전체 목록을 Gemini에 한 번 더 보내 과목·주제 폴더 이름을 맞춘다 (살펴볼 때마다 호출 1번, 같은 목록이면 저장된 답)
+        self.llm_consolidate = _bool("LLM_CONSOLIDATE", True)
         # 한 번 살펴볼 때 AI 분석에 쓰는 최대 시간(초). 넘으면 남은 파일은 규칙 기반으로 마무리 (시연이 멈추지 않도록)
         self.llm_total_budget_seconds = float(os.getenv("LLM_TOTAL_BUDGET_SECONDS", "60"))
         # 모델이 답하기 전에 '생각'하는 정도 (minimal·low·medium·high). 파일 분류는 low면 충분하고 훨씬 빠르다. 비우면 모델 기본값
