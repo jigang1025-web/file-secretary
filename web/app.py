@@ -485,7 +485,7 @@ def start_view() -> None:
     st.markdown(
         '<div class="fs-kpis">'
         f'<div class="fs-kpi hl"><small>정리할 파일</small><b>{loose}</b></div>'
-        f'<div class="fs-kpi"><small>정리된 파일</small><b>{organized}</b></div>'
+        f'<div class="fs-kpi" title="이미 폴더 안에 들어 있는 파일"><small>폴더 안 파일</small><b>{organized}</b></div>'
         '</div>', unsafe_allow_html=True)
     left, right = st.columns([2, 3], gap="large")
     with left:

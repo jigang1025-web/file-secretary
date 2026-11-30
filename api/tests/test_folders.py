@@ -109,3 +109,21 @@ def test_settings_show_examples_and_model_used(client, session, app_env, fake_ge
     cfg = client.get("/api/v1/settings").json()
     assert cfg["ai_model"] == "backup-lite" and cfg["gemini_model"] != "backup-lite"
     assert cfg["ai_model_at"]
+
+
+def test_deleted_files_leave_the_list(client, session, app_env):
+    """탐색기에서 지운 파일은 '폴더 안 파일' 수와 찾기 목록에서 빠진다. 폴더가 안 보이면 아무것도 안 지운다."""
+    (app_env / "학사").mkdir()
+    (app_env / "학사" / "공지.txt").write_text("수강신청 공지", encoding="utf-8")
+    (app_env / "학사" / "성적.txt").write_text("성적 확인", encoding="utf-8")
+    (app_env / "메모.txt").write_text("흩어진 파일", encoding="utf-8")
+    planner.reindex_existing(session, app_env, get_app_settings(session))
+    assert client.get("/api/v1/stats").json()["organized_files"] == 2
+
+    (app_env / "학사" / "성적.txt").unlink()
+    assert planner.prune_missing(session, app_env) == 1
+    assert client.get("/api/v1/stats").json()["organized_files"] == 1
+    assert session.query(FileRecord).filter(FileRecord.path_rel == "학사/성적.txt").count() == 0
+
+    assert planner.prune_missing(session, app_env / "없는폴더") == 0      # 연결이 끊긴 폴더는 건드리지 않음
+    assert session.query(FileRecord).count() == 1
