@@ -108,6 +108,8 @@ div[data-testid="stTab"][aria-selected="true"] p {color: var(--acc-ink);}
   background: var(--acc); border-color: var(--acc); color: #fff; font-weight: 700; border-radius: 11px;
   box-shadow: 0 4px 14px rgba(217, 119, 6, .28);}
 .stApp button[kind="primary"]:hover, .stApp button[kind="primaryFormSubmit"]:hover {background: var(--acc-hover); border-color: var(--acc-hover); color: #fff;}
+.stApp button[kind="primary"]:disabled, .stApp button[data-testid^="stBaseButton-primary"]:disabled {
+  background: #E7DFD3; border-color: #E7DFD3; color: #9A8F80; box-shadow: none; cursor: not-allowed;}
 .stApp button[kind="secondary"], .stApp button[kind="secondaryFormSubmit"], .stApp [data-testid="stDownloadButton"] button {
   background: var(--card); border: 1px solid var(--line); color: #44403C; font-weight: 700; border-radius: 11px;}
 .stApp button[kind="secondary"]:hover, .stApp [data-testid="stDownloadButton"] button:hover {border-color: var(--acc); color: var(--acc-ink);}
@@ -470,15 +472,20 @@ def item_note(it: dict) -> str:
 @st.fragment(run_every=LIVE_SECONDS)
 def start_view() -> None:
     """1단계 시작 화면. 새 파일이 들어오거나 미리 읽기가 끝나면 저절로 바뀐다."""
-    steps(1)
     live_stats = api("GET", "/api/v1/stats") or {}
     loose = live_stats.get("loose_files", 0)
-    heading(f"정리가 필요한 파일이 {loose}개 있어요",
-            "AI가 파일을 열어 보고 알아보기 쉬운 이름과 폴더를 골라 드려요. <b>확인을 누르기 전에는 아무것도 옮기지 않아요.</b>")
+    organized = live_stats.get("organized_files", 0)
+    if loose == 0 and organized > 0:   # 다 정리된 폴더: 단계 표시를 모두 완료로
+        steps(4)
+        heading("모두 정리돼 있어요", "새 파일이 들어오면 알아서 읽어 둘게요.")
+    else:
+        steps(1)
+        heading(f"정리가 필요한 파일이 {loose}개 있어요",
+                "AI가 파일을 열어 보고 알아보기 쉬운 이름과 폴더를 골라 드려요. <b>확인을 누르기 전에는 아무것도 옮기지 않아요.</b>")
     st.markdown(
         '<div class="fs-kpis">'
         f'<div class="fs-kpi hl"><small>정리할 파일</small><b>{loose}</b></div>'
-        f'<div class="fs-kpi"><small>정리된 파일</small><b>{live_stats.get("organized_files", 0)}</b></div>'
+        f'<div class="fs-kpi"><small>정리된 파일</small><b>{organized}</b></div>'
         '</div>', unsafe_allow_html=True)
     left, right = st.columns([2, 3], gap="large")
     with left:
@@ -489,10 +496,7 @@ def start_view() -> None:
             if st.button("폴더 살펴보기", type="primary", disabled=loose == 0, use_container_width=True):
                 start_scan()
             if loose == 0:
-                if cfg.get("demo_reset_available"):
-                    st.caption("정리할 파일이 없어요. 설정 탭에서 '연습 폴더 초기화'를 누르면 연습용 파일이 들어와요.")
-                else:
-                    st.caption("정리할 파일이 없어요. 새 파일이 들어오면 자동으로 미리 읽어 둘게요.")
+                st.caption("지금은 정리할 파일이 없어요. 새 파일이 들어오면 알아서 읽어 둘게요.")
     with right:
         tree = api("GET", "/api/v1/tree", params={"depth": 1}) or {}
         st.markdown(panel("지금 폴더", f"정리할 파일 {loose}개", render_tree(tree_from_api(tree), "정리 폴더", max_files=12)),
