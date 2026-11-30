@@ -100,6 +100,17 @@ docker compose up -d
 - 폴더 **맨 위에 흩어진 파일만** 정리합니다. 이미 만든 하위 폴더 안은 건드리지 않습니다.
 - 진짜 폴더에서는 '연습 폴더 초기화'가 동작하지 않습니다 (실수 방지).
 
+## 바탕화면 아이콘으로 열기 (Windows)
+
+한 번만 실행하면 바탕화면에 **파일 정리 비서** 아이콘이 생깁니다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\install-shortcut.ps1
+```
+
+아이콘을 더블클릭하면 Docker Desktop 켜기 → `docker compose up -d` → 브라우저 열기를 차례로 합니다(`scripts/windows/start.ps1`).
+이미 켜져 있으면 바로 화면을 엽니다. 코드를 새로 받은 뒤(`git pull`)에는 한 번 `docker compose up -d --build`로 다시 만들어 주세요.
+
 ## Docker 없이 실행 (개발용)
 
 ```bash
