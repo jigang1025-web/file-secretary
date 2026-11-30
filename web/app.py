@@ -549,6 +549,18 @@ with tab_clean:
     elif not plan:  # ---- 1단계: 시작 화면 (실시간) ----
         start_view()
 
+    elif not plan["items"]:  # ---- 2단계: 옮길 파일이 하나도 없을 때 ----
+        steps(2)
+        heading("옮길 파일이 없어요",
+                "폴더가 비어 있거나, 이미 정리가 끝난 폴더예요. 다른 폴더를 고르려면 <b>설정</b> 탭을 열어 주세요.")
+        e1, e2, _ = st.columns([1, 1, 4])
+        if e1.button("다시 살펴보기", use_container_width=True):
+            start_scan()
+        if e2.button("닫기", use_container_width=True):
+            api("DELETE", f"/api/v1/plans/{plan['id']}")
+            st.session_state.pop("plan", None)
+            st.rerun()
+
     else:  # ---- 2단계: 미리보기 ----
         steps(2)
         items = plan["items"]
