@@ -13,6 +13,7 @@ services:
   db:
     image: postgres:17
     container_name: secretary-db
+    restart: unless-stopped   # Docker Desktop을 켜면 저절로 다시 켜짐
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-secretary}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secretary}
@@ -31,6 +32,7 @@ services:
     build: ./api
     image: ${DOCKERHUB_USER:-local}/file-secretary-api:${TAG:-0.1.0}
     container_name: secretary-api
+    restart: unless-stopped   # Docker Desktop을 켜면 저절로 다시 켜짐
     env_file:
       - path: .env
         required: false
@@ -95,6 +97,7 @@ services:
     build: ./web
     image: ${DOCKERHUB_USER:-local}/file-secretary-web:${TAG:-0.1.0}
     container_name: secretary-web
+    restart: unless-stopped   # Docker Desktop을 켜면 저절로 다시 켜짐
     environment:
       API_URL: http://api:8000                 # 컨테이너끼리는 서비스 이름으로 접근 (Docker DNS)
       PUBLIC_API_URL: http://localhost:8000    # 브라우저에서 여는 API 문서 주소
