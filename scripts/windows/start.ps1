@@ -5,9 +5,21 @@ $Host.UI.RawUI.WindowTitle = '파일 정리 비서'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $url = 'http://localhost:8501'
 
+# 화면이 응답하는지 확인한다. 프록시를 거치지 않고, IPv4(127.0.0.1)부터 시도한다
+# (서비스는 127.0.0.1에만 열려 있어 'localhost'가 IPv6로 가면 응답이 없을 수 있음)
 function Test-Web {
-    try { Invoke-WebRequest "$url/_stcore/health" -UseBasicParsing -TimeoutSec 2 | Out-Null; return $true }
-    catch { return $false }
+    foreach ($name in @('127.0.0.1', 'localhost')) {
+        try {
+            $request = [System.Net.HttpWebRequest]::Create("http://${name}:8501/_stcore/health")
+            $request.Proxy = $null
+            $request.Timeout = 3000
+            $response = $request.GetResponse()
+            $ok = [int]$response.StatusCode -eq 200
+            $response.Close()
+            if ($ok) { return $true }
+        } catch { }
+    }
+    return $false
 }
 function Stop-WithError($message) {
     Write-Host ''
@@ -47,9 +59,12 @@ Pop-Location
 if ($code -ne 0) { Stop-WithError '서비스를 켜지 못했습니다. 위 메시지를 확인해 주세요.' }
 
 Write-Host '화면이 준비되기를 기다리는 중이에요...'
-$deadline = (Get-Date).AddMinutes(2)
+$deadline = (Get-Date).AddSeconds(60)
 while ((Get-Date) -lt $deadline) {
     if (Test-Web) { Start-Process $url; exit 0 }
     Start-Sleep -Seconds 2
 }
-Stop-WithError "화면이 2분 안에 뜨지 않았습니다. 브라우저에서 $url 을 직접 열어 보세요."
+# 서비스는 켜졌는데 확인만 안 되는 경우가 있어, 일단 브라우저를 연다
+Write-Host '준비 확인이 안 됐지만 브라우저를 열어요. 화면이 비어 있으면 잠시 뒤 새로 고침(F5)을 눌러 주세요.' -ForegroundColor Yellow
+Start-Process $url
+Start-Sleep -Seconds 5
