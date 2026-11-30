@@ -30,7 +30,7 @@ from .config import settings
 from . import analyzer, db, search
 from .db import WatcherStatus, get_app_settings, init_db
 from .folders import current_root
-from .planner import list_candidates, prefetch, warm_plan
+from .planner import list_candidates, prefetch, prune_missing, warm_plan
 
 log = logging.getLogger("app.watcher")
 HEARTBEAT = Path(os.getenv("WATCH_HEARTBEAT", "/tmp/watcher.heartbeat"))
@@ -199,6 +199,11 @@ def main() -> None:
         if root != state.root:
             log.info("정리 폴더: %s", root)
             state = WatchState(root=root)
+        try:
+            with db.SessionLocal() as session:
+                prune_missing(session, root)   # 탐색기에서 지운 파일은 '폴더 안 파일' 수와 찾기 결과에서 뺀다
+        except Exception:  # noqa: BLE001
+            log.exception("없어진 파일 정리 중 오류 (다음 주기에 다시 시도)")
         if settings.use_gemini and root.is_dir():
             try:
                 summary = scan_once(state, root)

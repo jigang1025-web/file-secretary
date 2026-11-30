@@ -503,6 +503,7 @@ def warm_plan(session: Session, root: Path, cfg: AppSettings) -> None:
 
 def build_plan(session: Session, root: Path, cfg: AppSettings, limit: int | None = None) -> Plan:
     root = root.resolve()
+    prune_missing(session, root)
     works, insights = _prepare(session, root, cfg, limit)
 
     # ⑤ 새 이름·폴더 (민감 파일은 다른 파일의 폴더가 정해진 뒤에 자리를 찾는다)
@@ -584,6 +585,31 @@ def _upsert_record(session: Session, root_key: str, rel_path: str, w: _Work, ins
 REINDEX_DEPTH = 4
 
 
+def prune_missing(session: Session, root: Path) -> int:
+    """탐색기에서 지우거나 옮겨서 실제로 없어진 파일을 목록에서 뺀다. 뺀 개수를 돌려준다.
+    폴더 자체가 안 보이거나 텅 비어 있으면(연결이 끊긴 경우일 수 있으므로) 아무것도 지우지 않는다."""
+    root = root.resolve()
+    try:
+        if not root.is_dir() or not any(root.iterdir()):
+            return 0
+    except OSError:
+        return 0
+    gone = []
+    for rec in session.scalars(select(FileRecord).where(FileRecord.root == str(root))):
+        try:
+            missing = not safe_join(root, rec.path_rel).is_file()
+        except (ValueError, OSError):
+            missing = True
+        if missing:
+            gone.append(rec)
+    for rec in gone:
+        session.delete(rec)
+    if gone:
+        session.commit()
+        log.info("없어진 파일 %d개를 목록에서 뺐습니다", len(gone))
+    return len(gone)
+
+
 def reindex_existing(session: Session, root: Path, cfg: AppSettings, limit: int = 400) -> int:
     """정리 폴더를 바꿨을 때, 하위 폴더에 이미 정리돼 있는 파일을 검색 색인에 넣는다 (Gemini 호출 없음).
     저장된 AI 분석이 있으면 그 결과를, 없으면 파일 이름과 폴더 이름으로 색인한다. 새로 색인한 파일 수를 돌려준다."""
@@ -591,6 +617,7 @@ def reindex_existing(session: Session, root: Path, cfg: AppSettings, limit: int 
 
     root = root.resolve()
     key = str(root)
+    prune_missing(session, root)
     have = set(session.scalars(select(FileRecord.path_rel).where(FileRecord.root == key)))
     want_image = settings.use_gemini and cfg.analyze_images
     count = 0
