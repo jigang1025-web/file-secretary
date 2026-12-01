@@ -398,6 +398,26 @@ def _make_inputs(works: list[_Work], want_image: bool) -> list[analyzer.Analysis
     return inputs
 
 
+def forget_analysis(session: Session, root: Path, cfg: AppSettings) -> int:
+    """'기본 모델로 다시 분석': 지금 폴더의 흩어진 파일에 저장된 AI 분석·폴더 이름 맞추기·검색 답을 지운다.
+    지운 파일 수를 돌려준다. 파일 자체와 정리 기록은 건드리지 않는다."""
+    from .db import SearchCache
+
+    root = root.resolve()
+    works = _collect(session, root, list_candidates(root, settings.max_files_per_scan))
+    keys = {_cache_key(w.sha, cfg, cfg.analyze_images) for w in works if not w.duplicate_of}
+    gone = 0
+    for row in session.scalars(select(AnalysisCache).where(AnalysisCache.key.in_(keys))).all():
+        session.delete(row)
+        gone += 1
+    for row in session.scalars(select(AnalysisCache).where(AnalysisCache.key.like("consolidate:%"))).all():
+        session.delete(row)
+    for row in session.scalars(select(SearchCache)).all():
+        session.delete(row)
+    session.commit()
+    return gone
+
+
 def prefetch(session: Session, root: Path, cfg: AppSettings, paths: list[Path], progress=None) -> dict[str, str]:
     """감시 데몬용: 새 파일을 미리 Gemini로 분석해 저장만 한다 (계획은 만들지 않음).
 
@@ -479,6 +499,7 @@ def _consolidate(session, works, insights: dict, known: list[str], topics: list[
 def _prepare(session: Session, root: Path, cfg: AppSettings, limit: int | None = None):
     """정리 계획에 필요한 분석을 모두 끝낸다: 파일 정보 → 내용 읽기 → AI 분석(저장 결과 우선) → 폴더 이름 맞추기."""
     limit = min(limit or settings.max_files_per_scan, settings.max_files_per_scan)
+    analyzer.set_reanalyze_window(cfg.reanalyze_at)
     works = _collect(session, root, list_candidates(root, limit))
     want_image = settings.use_gemini and cfg.analyze_images
     _extract_all([w for w in works if not w.duplicate_of], cfg, want_image)

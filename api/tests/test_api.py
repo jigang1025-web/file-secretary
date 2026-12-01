@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
-from app.db import FileRecord
+from app import planner
+from app.db import FileRecord, get_app_settings
 
 
 def test_health_without_key_and_auth_required(client):
@@ -156,3 +157,25 @@ def test_init_db_upgrades_old_file_records(tmp_path, monkeypatch):
         assert root == str(db.settings.target_dir.resolve())
         # 다른 폴더라면 같은 경로도 저장할 수 있다
         conn.execute(text("INSERT INTO file_records (id, root, path_rel, title) VALUES (2, '/other', '수업/a.pdf', '다른 폴더')"))
+
+
+def test_reanalyze_forgets_cache_and_skips_lite(client, session, demo_target, fake_gemini, monkeypatch):
+    """'기본 모델로 다시 분석': 흩어진 파일의 저장된 분석을 지우고, 정해진 시간 동안 분석에 Flash-Lite를 쓰지 않는다."""
+    from app import analyzer
+    from app.config import settings
+    from app.db import AnalysisCache
+    monkeypatch.setattr(settings, "llm_cache", True)
+    monkeypatch.setattr(settings, "gemini_fallback_models", ["gemini-x-flash-lite"])
+    files = planner.list_candidates(demo_target, 100)
+    planner.prefetch(session, demo_target, get_app_settings(session), files)
+    assert session.query(AnalysisCache).count() > 0
+    r = client.post("/api/v1/reanalyze")
+    assert r.status_code == 200 and r.json()["files"] > 0
+    session.expire_all()
+    left = [r.key for r in session.query(AnalysisCache).all()]
+    assert left == [], left
+    assert get_app_settings(session).reanalyze_at is not None
+    analyzer.set_reanalyze_window(get_app_settings(session).reanalyze_at)
+    assert all(not analyzer.is_lite(m) for m in analyzer.model_chain())
+    analyzer.set_reanalyze_window(None)
+    assert "gemini-x-flash-lite" in analyzer.model_chain()

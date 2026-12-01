@@ -387,6 +387,21 @@ def _call_gemini(parts: list[dict], system: str, schema: dict, model: str | None
 # 단, 정해진 시간(LLM_STICKY_SECONDS)이 지나면 다시 기본 모델부터 시도한다 (한도가 풀렸을 수 있으므로).
 _active_model: str | None = None
 _active_since: float = 0.0
+# 이 시각(time.time())까지는 분석에 Flash-Lite를 쓰지 않는다 ('기본 모델로 다시 분석' 버튼)
+no_lite_until: float = 0.0
+
+
+def is_lite(model: str) -> bool:
+    return "lite" in model.lower()
+
+
+def set_reanalyze_window(reanalyze_at) -> None:
+    """설정의 reanalyze_at(datetime)으로 Flash-Lite를 쓰지 않는 기간을 맞춘다 (감시 데몬·API가 부른다)."""
+    global no_lite_until
+    if reanalyze_at is not None and reanalyze_at.tzinfo is None:   # SQLite는 시간대 없이 UTC로 저장한다
+        from datetime import timezone
+        reanalyze_at = reanalyze_at.replace(tzinfo=timezone.utc)
+    no_lite_until = (reanalyze_at.timestamp() + settings.reanalyze_window_seconds) if reanalyze_at else 0.0
 # Gemini가 답할 때마다 그 모델 이름으로 부른다 (db.init_db가 DB에 적는 함수를 넣는다 → 화면에 '지금 쓰는 AI' 표시)
 model_listener: Callable[[str], None] | None = None
 
@@ -482,6 +497,8 @@ def reset_gate() -> None:
 
 def model_chain() -> list[str]:
     chain = [settings.gemini_model, *settings.gemini_fallback_models]
+    if time.time() < no_lite_until:   # 다시 분석 중: 기본 모델들로만 (모두 막히면 나중에 다시 시도)
+        chain = [m for m in chain if not is_lite(m)] or chain
     fresh = time.monotonic() - _active_since < settings.llm_sticky_seconds
     if _active_model in chain and fresh:  # 최근에 성공한 모델을 먼저 (잠깐만)
         chain.remove(_active_model)

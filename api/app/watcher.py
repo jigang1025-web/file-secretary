@@ -190,6 +190,8 @@ def main() -> None:
     log.info("폴더 감시 시작 (%d초마다)", settings.watch_interval_seconds)
     state = WatchState()
     missing_since: dict = {}   # 없어진 파일을 처음 본 시각 (prune_missing의 기다림용)
+    reanalyze_seen = None      # '기본 모델로 다시 분석'을 누른 시각 (바뀌면 처음부터 다시 읽는다)
+    first_cycle = True
     while not stopping:
         HEARTBEAT.touch()  # 컨테이너 healthcheck가 이 파일이 최근에 바뀌었는지 본다
         try:
@@ -197,6 +199,18 @@ def main() -> None:
                 root = current_root(session)   # 설정 화면에서 정리 폴더를 바꾸면 다음 주기부터 그 폴더를 본다
         except Exception:  # noqa: BLE001
             root = settings.target_dir.resolve()
+        try:
+            with db.SessionLocal() as session:
+                reanalyze_at = get_app_settings(session).reanalyze_at
+        except Exception:  # noqa: BLE001
+            reanalyze_at = reanalyze_seen
+        analyzer.set_reanalyze_window(reanalyze_at)
+        if reanalyze_at != reanalyze_seen:
+            if not first_cycle:
+                log.info("기본 모델로 다시 분석 요청 → 흩어진 파일을 처음부터 다시 읽습니다")
+                state = WatchState(root=root)
+            reanalyze_seen = reanalyze_at
+        first_cycle = False
         if root != state.root:
             log.info("정리 폴더: %s", root)
             state = WatchState(root=root)
