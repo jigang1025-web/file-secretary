@@ -585,25 +585,41 @@ def _upsert_record(session: Session, root_key: str, rel_path: str, w: _Work, ins
 REINDEX_DEPTH = 4
 
 
-def prune_missing(session: Session, root: Path) -> int:
+def prune_missing(session: Session, root: Path, grace_seconds: float = 0,
+                  pending: dict | None = None, now: float | None = None) -> int:
     """탐색기에서 지우거나 옮겨서 실제로 없어진 파일을 목록에서 뺀다. 뺀 개수를 돌려준다.
-    폴더 자체가 안 보이거나 텅 비어 있으면(연결이 끊긴 경우일 수 있으므로) 아무것도 지우지 않는다."""
+    폴더 자체가 안 보이거나 텅 비어 있으면(연결이 끊긴 경우일 수 있으므로) 아무것도 지우지 않는다.
+    grace_seconds·pending(감시 데몬용): 처음 없어진 것을 본 뒤 그 시간이 지나도 계속 없을 때만 뺀다.
+    → 정리·되돌리기가 파일을 옮기는 도중(목록 고치기 전)에 지워 버리는 일을 막는다."""
     root = root.resolve()
     try:
         if not root.is_dir() or not any(root.iterdir()):
             return 0
     except OSError:
         return 0
-    gone = []
+    now = time.monotonic() if now is None else now
+    gone, still_missing = [], set()
     for rec in session.scalars(select(FileRecord).where(FileRecord.root == str(root))):
         try:
             missing = not safe_join(root, rec.path_rel).is_file()
         except (ValueError, OSError):
             missing = True
-        if missing:
-            gone.append(rec)
+        if not missing:
+            continue
+        if grace_seconds and pending is not None:
+            key = (rec.id, rec.path_rel)
+            still_missing.add(key)
+            if now - pending.setdefault(key, now) < grace_seconds:
+                continue
+        gone.append(rec)
+    if pending is not None:   # 다시 생겼거나 위치가 바뀐 파일은 기다리는 목록에서 뺀다
+        for key in list(pending):
+            if key not in still_missing:
+                pending.pop(key, None)
     for rec in gone:
         session.delete(rec)
+        if pending is not None:
+            pending.pop((rec.id, rec.path_rel), None)
     if gone:
         session.commit()
         log.info("없어진 파일 %d개를 목록에서 뺐습니다", len(gone))

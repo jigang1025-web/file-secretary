@@ -127,3 +127,31 @@ def test_deleted_files_leave_the_list(client, session, app_env):
 
     assert planner.prune_missing(session, app_env / "없는폴더") == 0      # 연결이 끊긴 폴더는 건드리지 않음
     assert session.query(FileRecord).count() == 1
+
+
+def test_prune_waits_while_files_are_moving(session, app_env):
+    """감시 데몬은 없어진 파일을 바로 빼지 않고 잠깐 기다린다 (정리·되돌리기가 옮기는 도중 지우지 않게)."""
+    (app_env / "학사").mkdir()
+    (app_env / "학사" / "공지.txt").write_text("수강신청 공지", encoding="utf-8")
+    planner.reindex_existing(session, app_env, get_app_settings(session))
+    rec = session.query(FileRecord).one()
+    pending: dict = {}
+    (app_env / "학사" / "공지.txt").rename(app_env / "공지.txt")          # 되돌리기가 파일을 옮김 (목록은 아직)
+    assert planner.prune_missing(session, app_env, 180, pending, now=0) == 0
+    rec.path_rel = "공지.txt"; session.commit()                           # 되돌리기가 목록을 고침
+    assert planner.prune_missing(session, app_env, 180, pending, now=500) == 0
+    assert session.query(FileRecord).count() == 1 and pending == {}
+    (app_env / "공지.txt").unlink()                                        # 정말 지움
+    assert planner.prune_missing(session, app_env, 180, pending, now=600) == 0
+    assert planner.prune_missing(session, app_env, 180, pending, now=800) == 1
+
+
+def test_model_chain_returns_to_primary_after_sticky_time(app_env, monkeypatch):
+    """예비 모델이 한 번 답했어도 일정 시간이 지나면 다시 기본 모델부터 시도한다 (한도가 풀렸을 수 있음)."""
+    from app import analyzer
+    monkeypatch.setattr(settings, "gemini_fallback_models", ["lite"])
+    monkeypatch.setattr(analyzer, "_active_model", "lite")
+    monkeypatch.setattr(analyzer, "_active_since", analyzer.time.monotonic())
+    assert analyzer.model_chain()[0] == "lite"
+    monkeypatch.setattr(analyzer, "_active_since", analyzer.time.monotonic() - settings.llm_sticky_seconds - 1)
+    assert analyzer.model_chain()[0] == settings.gemini_model

@@ -109,3 +109,24 @@ def test_search_cache_survives_move_but_not_content_change(session, demo_target,
     session.commit()
     search(session, "기말 프로젝트 공지")
     assert len(fake_gemini.requests) == 2
+
+
+def test_search_tries_lite_first_and_skips_busy_model(session, demo_target, fake_gemini, monkeypatch):
+    """검색은 Flash-Lite부터, 붐비는(503) 모델은 바로 건너뛰고, 분석용 '지금 쓰는 AI' 기록은 건드리지 않는다."""
+    from app import analyzer
+    from app.config import settings
+    plan = planner.build_plan(session, demo_target, get_app_settings(session))
+    mover.apply_plan(session, plan, demo_target)
+    monkeypatch.setattr(settings, "gemini_fallback_models", ["gemini-x-flash-lite"])
+    fake_gemini.requests.clear()
+    target = session.query(FileRecord).filter(FileRecord.title == "AI 제목 0").first()
+    fake_gemini.search_responder = lambda ids, body: {"answer": "찾음", "results": [{"id": target.id, "reason": "r"}]}
+    fake_gemini.fail_models = {"gemini-x-flash-lite": 503}
+    seen = []
+    monkeypatch.setattr(analyzer, "model_listener", lambda m: seen.append(m))
+    before = analyzer._active_model
+    answer, hits, source = search(session, "AI 제목")
+    models = [r["body"]["model"] for r in fake_gemini.requests]
+    assert models == ["gemini-x-flash-lite", settings.gemini_model]   # Lite 먼저 → 503 → 기본 모델
+    assert source == "gemini" and hits[0].record.id == target.id
+    assert seen == [] and analyzer._active_model == before            # 검색은 분석 모델 표시를 바꾸지 않음

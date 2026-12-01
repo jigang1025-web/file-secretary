@@ -189,6 +189,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, _stop)
     log.info("폴더 감시 시작 (%d초마다)", settings.watch_interval_seconds)
     state = WatchState()
+    missing_since: dict = {}   # 없어진 파일을 처음 본 시각 (prune_missing의 기다림용)
     while not stopping:
         HEARTBEAT.touch()  # 컨테이너 healthcheck가 이 파일이 최근에 바뀌었는지 본다
         try:
@@ -201,7 +202,8 @@ def main() -> None:
             state = WatchState(root=root)
         try:
             with db.SessionLocal() as session:
-                prune_missing(session, root)   # 탐색기에서 지운 파일은 '폴더 안 파일' 수와 찾기 결과에서 뺀다
+                # 탐색기에서 지운 파일은 '폴더 안 파일' 수와 찾기 결과에서 뺀다 (정리·되돌리기 도중에 지우지 않게 잠깐 기다림)
+                prune_missing(session, root, settings.prune_grace_seconds, missing_since)
         except Exception:  # noqa: BLE001
             log.exception("없어진 파일 정리 중 오류 (다음 주기에 다시 시도)")
         if settings.use_gemini and root.is_dir():
