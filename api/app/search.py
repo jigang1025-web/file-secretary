@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date
 import logging
 import re
 import time
@@ -121,8 +122,20 @@ SEARCH_SCHEMA = {
 SEARCH_PROMPT = """너는 내 컴퓨터 파일을 찾아 주는 검색 비서다.
 사용자의 질문에 맞는 파일을 후보 목록에서만 골라 관련이 높은 순서로 최대 5개 답한다.
 - 후보에 없는 id를 만들지 않는다.
-- 맞는 파일이 없으면 results를 빈 배열로 두고 answer에 그렇게 말한다.
+- '지난주', '어제', '이번 달' 같은 말은 맨 위에 적힌 오늘 날짜를 기준으로 각 파일의 날짜와 비교해 판단한다.
+- 조건에 딱 맞는 파일이 없어도, 질문과 관련 있는 파일(같은 종류·주제)이 있으면 가까운 순서로 골라 주고,
+  reason에 무엇이 맞고 무엇이 다른지(예: 과제지만 날짜가 2주 전) 적는다.
+- 질문과 관련 있는 파일이 하나도 없을 때만 results를 빈 배열로 두고 answer에 그렇게 말한다.
 - answer는 한국어 1~2문장, reason은 왜 그 파일인지 한국어 한 문장."""
+
+
+WEEKDAYS = "월화수목금토일"
+
+
+def today_text() -> str:
+    """AI가 '지난주' 같은 말을 판단할 수 있게 보내는 오늘 날짜 (컨테이너 시간대 TZ=Asia/Seoul 기준)."""
+    d = date.today()
+    return f"{d.isoformat()} ({WEEKDAYS[d.weekday()]}요일)"
 
 
 def _describe(rec: FileRecord) -> str:
@@ -131,14 +144,14 @@ def _describe(rec: FileRecord) -> str:
             f"날짜: {rec.date} | 요약: {rec.summary} | 키워드: {kw}")
 
 
-SEARCH_CACHE_VERSION = 1
+SEARCH_CACHE_VERSION = 2   # 2: 오늘 날짜를 함께 보내고 키에도 넣음 ('지난주' 같은 질문의 답이 날마다 달라지므로)
 
 
 def cache_key(query: str, records: list[FileRecord]) -> str:
     """질문 + 검색 대상 파일의 내용(제목·요약·키워드 등)으로 만든 키. 파일이 옮겨져도(위치만 바뀜) 그대로 쓰고,
     내용이 바뀌거나 파일이 늘고 줄면 달라져서 다시 검색한다. 민감 파일은 AI에 보내지 않으므로 키에서 뺀다."""
     h = hashlib.sha256()
-    h.update(f"v{SEARCH_CACHE_VERSION}|{' '.join(query.lower().split())}|".encode())
+    h.update(f"v{SEARCH_CACHE_VERSION}|{today_text()}|{' '.join(query.lower().split())}|".encode())
     for r in sorted(records, key=lambda r: r.id):
         if r.sensitive:
             continue
@@ -225,7 +238,7 @@ def search(session: Session, query: str, limit: int = 8, timeout: float = 30) ->
         candidates += recent[: 30 - len(candidates)]
     if not candidates:
         return _mock("mock")
-    parts = [{"type": "text", "text": f"질문: {query}\n\n후보 파일 목록:\n" +
+    parts = [{"type": "text", "text": f"오늘: {today_text()}\n질문: {query}\n\n후보 파일 목록:\n" +
               "\n".join(_describe(r) for r in candidates)}]
     try:
         deadline = time.monotonic() + timeout
