@@ -130,3 +130,15 @@ def test_search_tries_lite_first_and_skips_busy_model(session, demo_target, fake
     assert models == ["gemini-x-flash-lite", settings.gemini_model]   # Lite 먼저 → 503 → 기본 모델
     assert source == "gemini" and hits[0].record.id == target.id
     assert seen == [] and analyzer._active_model == before            # 검색은 분석 모델 표시를 바꾸지 않음
+
+
+def test_search_sends_today_and_asks_for_related(session, demo_target, fake_gemini):
+    """'지난주' 같은 질문을 판단하도록 오늘 날짜를 보내고, 딱 맞지 않아도 관련 파일을 고르라고 지시한다."""
+    from app.search import SEARCH_PROMPT, today_text
+    plan = planner.build_plan(session, demo_target, get_app_settings(session))
+    mover.apply_plan(session, plan, demo_target)
+    fake_gemini.requests.clear()
+    search(session, "지난주에 받은 과제")
+    sent = json.dumps(fake_gemini.requests[-1]["body"], ensure_ascii=False)
+    assert f"오늘: {today_text()}" in sent
+    assert "관련 있는 파일" in SEARCH_PROMPT and "오늘 날짜를 기준으로" in SEARCH_PROMPT
