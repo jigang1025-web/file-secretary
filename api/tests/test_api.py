@@ -179,3 +179,11 @@ def test_reanalyze_forgets_cache_and_skips_lite(client, session, demo_target, fa
     assert all(not analyzer.is_lite(m) for m in analyzer.model_chain())
     analyzer.set_reanalyze_window(None)
     assert "gemini-x-flash-lite" in analyzer.model_chain()
+
+
+def test_loose_count_skips_system_files(client, app_env):
+    """'정리할 파일' 숫자는 감시 데몬과 같은 기준: Windows의 desktop.ini, 다운로드 중인 파일은 세지 않는다."""
+    (app_env / "메모.txt").write_text("메모", encoding="utf-8")
+    (app_env / "desktop.ini").write_text("[.ShellClassInfo]", encoding="utf-8")
+    (app_env / "받는중.pdf.crdownload").write_bytes(b"x")
+    assert client.get("/api/v1/stats").json()["loose_files"] == 1
