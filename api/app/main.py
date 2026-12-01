@@ -373,6 +373,19 @@ def demo_reset(session: Session = Depends(get_session)):
     return {"copied": count}
 
 
+@router.post("/reanalyze", tags=["system"])
+def reanalyze(session: Session = Depends(get_session)):
+    """지금 폴더의 흩어진 파일을 기본 모델(Flash-Lite 제외)로 다시 분석하게 한다.
+    저장된 분석을 지우고, 감시 데몬이 백그라운드에서 다시 읽는다. 일정 시간 동안 분석에 Flash-Lite를 쓰지 않는다."""
+    if not settings.use_gemini:
+        raise HTTPException(status_code=409, detail="Gemini를 쓰지 않는 설정이라 다시 분석할 수 없습니다.")
+    cfg = get_app_settings(session)
+    count = planner.forget_analysis(session, target_root(session), cfg)
+    cfg.reanalyze_at = datetime.now(timezone.utc)
+    session.commit()
+    return {"files": count, "hours": round(settings.reanalyze_window_seconds / 3600, 1)}
+
+
 # ---------------------------------------------------------------------------
 # 정리 폴더 고르기
 # ---------------------------------------------------------------------------

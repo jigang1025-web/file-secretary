@@ -851,6 +851,16 @@ with tab_cfg:
                             st.session_state.pop(key, None)
                         st.toast(f"연습용 파일 {res.get('copied', 0)}개를 다시 넣었어요.")
                         st.rerun()
+            st.markdown('<div class="fs-sec">기본 모델로 다시 분석</div>', unsafe_allow_html=True)
+            st.caption("지금 폴더의 흩어진 파일을 Flash-Lite 없이 기본 모델로 다시 읽어요. 감시 데몬이 백그라운드에서 "
+                       "처리하고, 하루 한도를 써요. 파일은 옮기지 않아요.")
+            if st.button("기본 모델로 다시 분석", use_container_width=True, key="reanalyze"):
+                res = api("POST", "/api/v1/reanalyze")
+                if res is not None:
+                    for key in ("plan", "search"):
+                        st.session_state.pop(key, None)
+                    st.toast(f"파일 {res.get('files', 0)}개를 다시 읽기 시작했어요. "
+                             f"{res.get('hours', 3)}시간 동안은 Flash-Lite를 쓰지 않아요.")
             st.markdown('<div class="fs-sec">KNIME 실습용 데이터</div>', unsafe_allow_html=True)
             st.caption("파일 정보와 분류 결과를 표(CSV)로 내려받아요. AI를 새로 부르지 않아요. 사용법은 `knime/README.md`.")
             if st.button("CSV 만들기", use_container_width=True):

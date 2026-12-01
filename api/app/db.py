@@ -47,6 +47,9 @@ class AppSettings(Base):
     keep_good_names: Mapped[bool] = mapped_column(Boolean, default=True)  # 이미 알아보기 쉬운 이름은 그대로
     # 정리 폴더: 연결한 내 사용자 폴더(BROWSE_ROOT) 안의 상대 경로. 비어 있으면 기본 폴더(TARGET_DIR)
     target_rel: Mapped[str] = mapped_column(String(1024), default="")
+    # '기본 모델로 다시 분석'을 누른 시각: 이때부터 REANALYZE_WINDOW_SECONDS 동안 분석에 Flash-Lite를 쓰지 않고,
+    # 감시 데몬은 값이 바뀐 것을 보고 흩어진 파일을 처음부터 다시 읽는다
+    reanalyze_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -225,7 +228,8 @@ def _add_missing_columns() -> None:
     from sqlalchemy import inspect, text
 
     added = {
-        "app_settings": {"keep_good_names": "BOOLEAN DEFAULT TRUE", "target_rel": "VARCHAR(1024) DEFAULT ''"},
+        "app_settings": {"keep_good_names": "BOOLEAN DEFAULT TRUE", "target_rel": "VARCHAR(1024) DEFAULT ''",
+                         "reanalyze_at": "TIMESTAMP WITH TIME ZONE NULL"},
         "plans": {"root": "VARCHAR(1024) DEFAULT ''"},
         "batches": {"root": "VARCHAR(1024) DEFAULT ''"},
         "file_records": {"root": "VARCHAR(1024) DEFAULT ''"},
