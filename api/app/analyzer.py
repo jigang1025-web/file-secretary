@@ -357,12 +357,12 @@ def build_parts(batch: list[AnalysisInput], course_names: list[str], topic_names
 
 
 def _call_gemini(parts: list[dict], system: str, schema: dict, model: str | None = None,
-                 timeout: float | None = None) -> str:
+                 timeout: float | None = None, retries: int | None = None) -> str:
     from google import genai  # 규칙 기반 모드에서는 SDK를 불러올 필요가 없음
 
     # 일시 오류(5xx)만 SDK가 다시 시도한다. 한도 초과(429)는 SDK에 맡기면 서버가 알려 준
     # 대기 시간(Retry-After)만큼 그대로 잠들어 버리므로(시간 제한도 무시) 직접 처리한다.
-    options: dict = {"retry_options": {"attempts": settings.llm_retry_attempts,
+    options: dict = {"retry_options": {"attempts": retries or settings.llm_retry_attempts,
                                        "initial_delay": 1.0, "max_delay": 6.0,
                                        "http_status_codes": [500, 502, 503, 504]}}
     if settings.gemini_base_url:
@@ -384,7 +384,9 @@ def _call_gemini(parts: list[dict], system: str, schema: dict, model: str | None
 
 
 # 마지막으로 성공한 모델. 기본 모델이 붐비면 다음 묶음부터는 이 모델로 바로 보낸다.
+# 단, 정해진 시간(LLM_STICKY_SECONDS)이 지나면 다시 기본 모델부터 시도한다 (한도가 풀렸을 수 있으므로).
 _active_model: str | None = None
+_active_since: float = 0.0
 # Gemini가 답할 때마다 그 모델 이름으로 부른다 (db.init_db가 DB에 적는 함수를 넣는다 → 화면에 '지금 쓰는 AI' 표시)
 model_listener: Callable[[str], None] | None = None
 
@@ -480,7 +482,8 @@ def reset_gate() -> None:
 
 def model_chain() -> list[str]:
     chain = [settings.gemini_model, *settings.gemini_fallback_models]
-    if _active_model in chain:  # 최근에 성공한 모델을 먼저
+    fresh = time.monotonic() - _active_since < settings.llm_sticky_seconds
+    if _active_model in chain and fresh:  # 최근에 성공한 모델을 먼저 (잠깐만)
         chain.remove(_active_model)
         chain.insert(0, _active_model)
     return list(dict.fromkeys(chain))
@@ -498,24 +501,32 @@ class QuotaExhausted(RuntimeError):
         self.retry_after = retry_after
 
 
-def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: float | None = None) -> str:
+def search_chain() -> list[str]:
+    """검색용 모델 순서: 가볍고 빠른 Flash-Lite를 먼저 (짧은 요약 중에서 고르는 일이라 충분하다)."""
+    chain = [settings.gemini_model, *settings.gemini_fallback_models]
+    return sorted(dict.fromkeys(chain), key=lambda m: 0 if "lite" in m.lower() else 1)
+
+
+def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: float | None = None,
+                    models: list[str] | None = None, per_model_timeout: float | None = None,
+                    record: bool = True) -> str:
     """Gemini 호출.
     - 한도 초과(429)면 그 모델을 서버가 알려 준 시간만큼 쉬게 하고 바로 예비 모델로 넘어간다.
     - 혼잡·지연 오류면 예비 모델로 넘어가고, 키 오류 등은 바로 알린다.
     - 모든 모델이 쉬는 중이면 잠깐(LLM_MAX_WAIT_SECONDS 이내)만 기다리고, 더 길면 포기한다."""
-    global _active_model
+    global _active_model, _active_since
     last: Exception | None = None
     failed: set[str] = set()   # 혼잡·지연으로 이번 호출에서 이미 실패한 모델
     while True:
         waits: list[float] = []
-        for model in model_chain():
+        for model in (models or model_chain()):
             if model in failed:
                 continue
             wait_s = _reserve(model)
             if wait_s > 0:
                 waits.append(wait_s)
                 continue
-            timeout = settings.llm_timeout_seconds
+            timeout = per_model_timeout or settings.llm_timeout_seconds
             if deadline is not None:
                 left = deadline - time.monotonic()
                 if left < 3:
@@ -525,7 +536,9 @@ def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: floa
             started = time.monotonic()
             log.info("Gemini 호출 시작: %s, 보낸 양 약 %dKB", model, size_kb)
             try:
-                text = _call_gemini(parts, system, schema, model, timeout)
+                # 모델별 시간 제한이 있으면 SDK가 같은 모델로 다시 시도하지 않게 해서 바로 다음 모델로 간다
+                text = _call_gemini(parts, system, schema, model, timeout,
+                                    retries=1 if per_model_timeout else None)
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 quota = quota_info(exc)
@@ -540,9 +553,11 @@ def call_with_retry(parts: list[dict], system: str, schema: dict, deadline: floa
                 failed.add(model)
                 continue
             log.info("Gemini 호출 성공: %s, %.1f초", model, time.monotonic() - started)
+            if not record:   # 검색처럼 따로 정한 순서로 부른 경우: 분석용 모델 기록·표시는 그대로 둔다
+                return text
             if model != _active_model:
                 log.info("Gemini 모델 %s 사용", model)
-            _active_model = model
+            _active_model, _active_since = model, time.monotonic()
             if model_listener:
                 try:
                     model_listener(model)

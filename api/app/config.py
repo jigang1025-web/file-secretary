@@ -52,6 +52,9 @@ class Settings:
         self.llm_daily_rest_seconds = float(os.getenv("LLM_DAILY_REST_SECONDS", "3600"))
         # 모든 모델이 한도에 걸렸을 때 이 시간(초) 안에 풀리면 기다리고, 더 길면 바로 포기한다
         self.llm_max_wait_seconds = float(os.getenv("LLM_MAX_WAIT_SECONDS", "45"))
+        self.llm_sticky_seconds = max(0, _int("LLM_STICKY_SECONDS", 1800))      # 예비 모델을 계속 먼저 쓰는 시간
+        self.search_model_timeout = max(3, _int("SEARCH_MODEL_TIMEOUT_SECONDS", 10))  # 검색: 모델 하나를 기다리는 최대 시간
+        self.prune_grace_seconds = max(0, _int("PRUNE_GRACE_SECONDS", 180))      # 없어진 파일을 목록에서 빼기 전 기다리는 시간
         # Gemini 결과를 파일 내용별로 저장해 두고 같은 파일은 다시 묻지 않는다 (무료 한도 절약·즉시 응답)
         self.llm_cache = _bool("LLM_CACHE", True)
         # 분석이 끝난 뒤 전체 목록을 Gemini에 한 번 더 보내 과목·주제 폴더 이름을 맞춘다 (살펴볼 때마다 호출 1번, 같은 목록이면 저장된 답)

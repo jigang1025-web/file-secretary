@@ -230,7 +230,10 @@ def search(session: Session, query: str, limit: int = 8, timeout: float = 30) ->
     try:
         deadline = time.monotonic() + timeout
         text = analyzer.run_with_limit(
-            lambda: analyzer.call_with_retry(parts, SEARCH_PROMPT, SEARCH_SCHEMA, deadline=deadline), timeout + 5)
+            lambda: analyzer.call_with_retry(parts, SEARCH_PROMPT, SEARCH_SCHEMA, deadline=deadline,
+                                             models=analyzer.search_chain(),
+                                             per_model_timeout=settings.search_model_timeout,
+                                             record=False), timeout + 5)
         parsed = _SearchAnswer.model_validate_json(text)
     except Exception as exc:  # noqa: BLE001
         log.warning("Gemini 검색 실패 → 단어 비교 결과로 대체: %s", exc)

@@ -408,7 +408,8 @@ def pill(text: str, dot: str = "", title: str = "") -> str:
 
 
 def ai_pill(c: dict) -> str:
-    """지금 쓰는 AI 모델: 마지막으로 실제 답한 모델 (한도 때문에 예비 모델로 바뀌면 글자도 바뀐다)."""
+    """지금 쓰는 AI 모델: 마지막으로 실제 답한 모델. 예비 모델 표시는 30분까지만
+    (그 뒤에는 서비스가 다시 기본 모델부터 시도하므로 기본 모델을 보여 준다)."""
     if c.get("llm_mode") != "gemini":
         return pill("AI 꺼짐 · 규칙 기반", "off")
     primary, used = c.get("gemini_model", ""), c.get("ai_model") or ""
@@ -416,7 +417,17 @@ def ai_pill(c: dict) -> str:
         return pill(f"AI · {primary}", "", "아직 이 모델로 답을 받은 적이 없어요")
     when = kst(c.get("ai_model_at"))
     if used != primary:
-        return pill(f"AI · {used} (예비)", "busy", f"기본 모델({primary}) 한도로 예비 모델 사용 · 마지막 답 {when}")
+        age = None
+        try:
+            at = datetime.fromisoformat(str(c.get("ai_model_at")).replace("Z", "+00:00"))
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - at).total_seconds()
+        except (TypeError, ValueError):
+            pass
+        if age is not None and age > 30 * 60:
+            return pill(f"AI · {primary}", "", f"다음 분석은 기본 모델부터 시도해요 · 마지막 답은 예비 모델({used}) {when}")
+        return pill(f"AI · {used} (예비)", "busy", f"기본 모델({primary})이 붐비거나 한도에 걸려 예비 모델 사용 · 마지막 답 {when}")
     return pill(f"AI · {used}", "", f"마지막 답 {when}")
 
 
