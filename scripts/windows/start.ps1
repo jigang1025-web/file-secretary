@@ -28,6 +28,47 @@ function Stop-WithError($message) {
     exit 1
 }
 
+# Docker Desktop 실행 파일 찾기: 설치 위치가 PC마다 달라서 여러 곳을 차례로 본다
+function Find-DockerDesktop {
+    $candidates = @()
+    # 1) docker 명령이 있는 곳에서 거슬러 올라가기 (...\Docker\resources\bin\docker.exe → ...\Docker\Docker Desktop.exe)
+    $cli = Get-Command docker -ErrorAction SilentlyContinue
+    if ($cli -and $cli.Source) {
+        $dir = Split-Path $cli.Source -Parent
+        for ($i = 0; $i -lt 3 -and $dir; $i++) {
+            $candidates += Join-Path $dir 'Docker Desktop.exe'
+            $dir = Split-Path $dir -Parent
+        }
+    }
+    # 2) 흔한 설치 위치
+    foreach ($base in @($env:ProgramFiles, $env:ProgramW6432, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if ($base) {
+            $candidates += Join-Path $base 'Docker\Docker\Docker Desktop.exe'
+            $candidates += Join-Path $base 'Programs\Docker\Docker\Docker Desktop.exe'
+        }
+    }
+    # 3) 설치 정보(레지스트리)의 설치 경로
+    foreach ($key in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Docker Desktop',
+                       'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Docker Desktop')) {
+        $loc = (Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallLocation
+        if ($loc) { $candidates += Join-Path $loc 'Docker Desktop.exe' }
+    }
+    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
+    # 4) 바탕화면·시작 메뉴의 'Docker Desktop' 바로가기가 가리키는 파일
+    $shell = New-Object -ComObject WScript.Shell
+    $places = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'),
+                [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'))
+    foreach ($place in $places) {
+        if (-not $place) { continue }
+        $links = Get-ChildItem $place -Filter 'Docker Desktop*.lnk' -Recurse -ErrorAction SilentlyContinue
+        foreach ($link in $links) {
+            $target = $shell.CreateShortcut($link.FullName).TargetPath
+            if ($target -and (Test-Path $target)) { return $target }
+        }
+    }
+    return $null
+}
+
 # 이미 켜져 있으면 바로 연다
 if (Test-Web) { Start-Process $url; exit 0 }
 
@@ -38,8 +79,10 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 docker info *> $null
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Docker Desktop을 켜는 중이에요... (처음에는 1분쯤 걸려요)'
-    $exe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-    if (-not (Test-Path $exe)) { Stop-WithError "Docker Desktop을 찾지 못했습니다: $exe" }
+    $exe = Find-DockerDesktop
+    if (-not $exe) {
+        Stop-WithError 'Docker Desktop 실행 파일을 찾지 못했습니다. Docker Desktop을 직접 연 뒤 아이콘을 다시 눌러 주세요.'
+    }
     Start-Process $exe
     $deadline = (Get-Date).AddMinutes(3)
     do {

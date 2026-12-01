@@ -22,10 +22,10 @@ AutoML 강의에서 배운 노드(CSV Reader, Row Filter, Partitioning, Decision
    - 원본 다운로드 폴더는 건드리지 않습니다. 파일은 50~200개 정도가 적당합니다.
 2. **폴더 감시 데몬**이 새 파일을 백그라운드에서 Gemini로 미리 분석합니다. 대시보드 오른쪽 위 상태가 "폴더 감시 · n/n 준비됨"이 될 때까지 기다립니다.
    - 무료 등급은 하루 요청 수가 정해져 있어 파일이 많으면 하루 넘게 걸릴 수 있습니다. 실패한 파일은 10분마다 다시 시도합니다.
-3. CSV 내려받기 (Gemini를 새로 부르지 않음):
+3. CSV 내려받기 (Gemini를 새로 부르지 않음): 대시보드 **설정 → 개발자용 → KNIME 실습용 데이터 → CSV 만들기 → knime_files.csv 내려받기**. 명령으로 받으려면:
 
 ```powershell
-cd $HOME\file-secretary\file-secretary
+cd $HOME\file-secretary-new
 $key = (Select-String -Path .env -Pattern "^SECRETARY_API_KEY=(.*)").Matches.Groups[1].Value
 curl.exe -H "X-API-Key: $key" http://localhost:8000/api/v1/export/knime.csv -o knime\data\files.csv
 ```
