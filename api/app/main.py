@@ -314,7 +314,8 @@ def tree(depth: int = Query(3, ge=1, le=6), session: Session = Depends(get_sessi
 def stats(session: Session = Depends(get_session)):
     root = target_root(session)
     here = FileRecord.root == str(root)
-    loose = sum(1 for p in root.iterdir() if p.is_file() and not p.name.startswith("."))
+    # 감시 데몬·살펴보기와 같은 기준으로 센다 (desktop.ini·다운로드 중인 파일 등은 빼고)
+    loose = len(planner.list_candidates(root, 10**6))
     rows = session.execute(select(FileRecord.category, func.count()).where(here).group_by(FileRecord.category)).all()
     organized = session.scalar(select(func.count()).select_from(FileRecord).where(here, FileRecord.path_rel.contains("/")))
     last = session.scalar(select(Batch.id).order_by(Batch.id.desc()).limit(1))
